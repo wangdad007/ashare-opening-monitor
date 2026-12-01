@@ -1,0 +1,139 @@
+import hashlib
+import json
+import math
+import os
+from datetime import datetime, date, time, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+class DataError(Exception):
+    """An actionable data/configuration failure, with no secret-bearing payload."""
+
+
+def now():
+    return datetime.now(TZ)
+
+
+def stamp(value):
+    if isinstance(value, datetime):
+        result = value
+    else:
+        try:
+            result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            raise DataError("时间必须为带时区的 ISO 8601 时间") from None
+    if result.tzinfo is None:
+        raise DataError("时间缺少时区；请使用 +08:00")
+    return result.astimezone(TZ)
+
+
+def at(day, clock):
+    return datetime.combine(date.fromisoformat(str(day)), time.fromisoformat(clock), TZ)
+
+
+def iso(value):
+    return value.astimezone(TZ).isoformat(timespec="seconds")
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            return json.load(stream, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    except (OSError, ValueError):
+        raise DataError("无法读取有效 JSON：" + str(path)) from None
+
+
+def write_json(path, data):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(target.suffix + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    temporary.replace(target)
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def clamp(value, lower=0.0, upper=1.0):
+    return max(lower, min(upper, value))
+
+
+def load_env(path):
+    if not path:
+        return
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise DataError("环境文件必须使用 KEY=VALUE，不执行 shell 语句")
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if not key.replace("_", "").isalnum():
+            raise DataError("无效环境变量名")
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+def load_config(path):
+    cfg = read_json(path)
+    root = Path(path).resolve().parent
+    for field in ("data_dir", "reports_dir"):
+        cfg[field] = str((root / cfg[field]).resolve())
+    ref = cfg["tushare"]["reference_file"]
+    cfg["tushare"]["reference_file"] = str((root / ref).resolve())
+    for field in ("a_threshold", "b_threshold"):
+        if not number(cfg[field]) or not 0 <= cfg[field] <= 100:
+            raise DataError(field + " 必须在 0—100 之间")
+    for field in ("min_confidence", "min_market_coverage"):
+        if not number(cfg[field]) or not 0 < cfg[field] <= 1:
+            raise DataError(field + " 必须在 (0, 1] 之间")
+    if not number(cfg["poll_seconds"]) or cfg["poll_seconds"] < 1:
+        raise DataError("轮询间隔不得小于1秒；使用独立后台采集与全局限速")
+    cfg.setdefault("score_seconds", 5)
+    if not number(cfg["score_seconds"]) or cfg["score_seconds"] < cfg["poll_seconds"]:
+        raise DataError("评分周期必须不短于行情轮询周期")
+    if cfg.get("kaipanla"):
+        settings = cfg.get("kaipanla", {})
+        for key in ("reference_file", "calendar_file", "vendor_universe_file"):
+            if settings.get(key):
+                settings[key] = str((root/settings[key]).resolve())
+        if settings.get("workers", 4) not in range(1,9):
+            raise DataError("后台详情并发数须为1—8")
+    return cfg
+
+
+def trade_day(calendar, day):
+    records = [x for x in calendar if x.get("date") == day]
+    if len(records) != 1 or type(records[0].get("is_open")) is not bool:
+        raise DataError("交易日历缺失或重复，拒绝按自然日猜测交易日：" + day)
+    item = records[0]
+    previous = item.get("previous")
+    if item["is_open"] and (not previous or previous >= day):
+        raise DataError("交易日历缺少有效的上一交易日")
+    return item
+
+
+def listing_age(stock, day):
+    """Use a reported IPO date, or a conservative observed-history age bound.
+
+    The first observed trade is not relabeled as an IPO date. It only proves the
+    instrument has existed for at least this long; unknown stays unknown.
+    """
+    value=stock.get("listing_date") or stock.get("first_verified_history_date")
+    try:
+        return (date.fromisoformat(day)-date.fromisoformat(value)).days
+    except (ValueError,TypeError):
+        return None

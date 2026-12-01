@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ashare-opening-monitor"
+version = "1.0.0"
+description = "A股开盘异动双引擎研究监控系统"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+ashare-monitor = "ashare_monitor.cli:main"
+ashare-monitor-web = "ashare_monitor.web:main"
+
+[tool.setuptools.packages.find]
+include = ["ashare_monitor*"]
+
+[tool.setuptools.package-data]
+ashare_monitor = ["templates/*.html", "resources/*.json", "web_static/*"]

@@ -1,0 +1,25 @@
+[Unit]
+Description=A-share opening research monitor (no trade execution)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace this directory and Python executable before installing.
+WorkingDirectory=/opt/ashare-opening-monitor
+ExecStart=/usr/bin/python3 -m ashare_monitor --config /opt/ashare-opening-monitor/config.live.json --env-file /opt/ashare-opening-monitor/.env daemon
+User=ashare
+Group=ashare
+Restart=on-failure
+RestartSec=60
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ashare-opening-monitor/data /opt/ashare-opening-monitor/reports
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

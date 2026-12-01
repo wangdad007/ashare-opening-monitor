@@ -1,0 +1,476 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-01T09:26:38Z",
+  "title": "Design System: 开盘监控工作台",
+  "extensions": {
+    "colorMeta": {
+      "canvas": {
+        "role": "neutral",
+        "displayName": "冷日光底",
+        "tonalRamp": [
+          "oklch(15.0% 0.00623 255.47)",
+          "oklch(26.5% 0.00623 255.47)",
+          "oklch(38.0% 0.00623 255.47)",
+          "oklch(49.5% 0.00623 255.47)",
+          "oklch(61.0% 0.00623 255.47)",
+          "oklch(72.5% 0.00623 255.47)",
+          "oklch(84.0% 0.00623 255.47)",
+          "oklch(95.0% 0.00623 255.47)"
+        ]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "白纸面",
+        "tonalRamp": [
+          "oklch(15.0% 0.00000 0.00)",
+          "oklch(26.5% 0.00000 0.00)",
+          "oklch(38.0% 0.00000 0.00)",
+          "oklch(49.5% 0.00000 0.00)",
+          "oklch(61.0% 0.00000 0.00)",
+          "oklch(72.5% 0.00000 0.00)",
+          "oklch(84.0% 0.00000 0.00)",
+          "oklch(95.0% 0.00000 0.00)"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "正文墨",
+        "tonalRamp": [
+          "oklch(15.0% 0.04624 251.97)",
+          "oklch(26.5% 0.04624 251.97)",
+          "oklch(38.0% 0.04624 251.97)",
+          "oklch(49.5% 0.04624 251.97)",
+          "oklch(61.0% 0.04624 251.97)",
+          "oklch(72.5% 0.04624 251.97)",
+          "oklch(84.0% 0.04624 251.97)",
+          "oklch(95.0% 0.04624 251.97)"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "说明灰",
+        "tonalRamp": [
+          "oklch(15.0% 0.03715 249.94)",
+          "oklch(26.5% 0.03715 249.94)",
+          "oklch(38.0% 0.03715 249.94)",
+          "oklch(49.5% 0.03715 249.94)",
+          "oklch(61.0% 0.03715 249.94)",
+          "oklch(72.5% 0.03715 249.94)",
+          "oklch(84.0% 0.03715 249.94)",
+          "oklch(95.0% 0.03715 249.94)"
+        ]
+      },
+      "faint": {
+        "role": "neutral",
+        "displayName": "浅雾灰",
+        "tonalRamp": [
+          "oklch(15.0% 0.00797 253.85)",
+          "oklch(26.5% 0.00797 253.85)",
+          "oklch(38.0% 0.00797 253.85)",
+          "oklch(49.5% 0.00797 253.85)",
+          "oklch(61.0% 0.00797 253.85)",
+          "oklch(72.5% 0.00797 253.85)",
+          "oklch(84.0% 0.00797 253.85)",
+          "oklch(95.0% 0.00797 253.85)"
+        ]
+      },
+      "line": {
+        "role": "neutral",
+        "displayName": "细线灰",
+        "tonalRamp": [
+          "oklch(15.0% 0.01263 255.51)",
+          "oklch(26.5% 0.01263 255.51)",
+          "oklch(38.0% 0.01263 255.51)",
+          "oklch(49.5% 0.01263 255.51)",
+          "oklch(61.0% 0.01263 255.51)",
+          "oklch(72.5% 0.01263 255.51)",
+          "oklch(84.0% 0.01263 255.51)",
+          "oklch(95.0% 0.01263 255.51)"
+        ]
+      },
+      "blue": {
+        "role": "primary",
+        "displayName": "研究蓝",
+        "tonalRamp": [
+          "oklch(15.0% 0.11791 253.45)",
+          "oklch(26.5% 0.11791 253.45)",
+          "oklch(38.0% 0.11791 253.45)",
+          "oklch(49.5% 0.11791 253.45)",
+          "oklch(61.0% 0.11791 253.45)",
+          "oklch(72.5% 0.11791 253.45)",
+          "oklch(84.0% 0.11791 253.45)",
+          "oklch(95.0% 0.11791 253.45)"
+        ]
+      },
+      "blue-soft": {
+        "role": "primary",
+        "displayName": "浅蓝纸面",
+        "tonalRamp": [
+          "oklch(15.0% 0.01138 252.09)",
+          "oklch(26.5% 0.01138 252.09)",
+          "oklch(38.0% 0.01138 252.09)",
+          "oklch(49.5% 0.01138 252.09)",
+          "oklch(61.0% 0.01138 252.09)",
+          "oklch(72.5% 0.01138 252.09)",
+          "oklch(84.0% 0.01138 252.09)",
+          "oklch(95.0% 0.01138 252.09)"
+        ]
+      },
+      "navy": {
+        "role": "neutral",
+        "displayName": "导航海军蓝",
+        "tonalRamp": [
+          "oklch(15.0% 0.04981 252.94)",
+          "oklch(26.5% 0.04981 252.94)",
+          "oklch(38.0% 0.04981 252.94)",
+          "oklch(49.5% 0.04981 252.94)",
+          "oklch(61.0% 0.04981 252.94)",
+          "oklch(72.5% 0.04981 252.94)",
+          "oklch(84.0% 0.04981 252.94)",
+          "oklch(95.0% 0.04981 252.94)"
+        ]
+      },
+      "nav-ink": {
+        "role": "neutral",
+        "displayName": "导航浅墨",
+        "tonalRamp": [
+          "oklch(15.0% 0.02772 249.89)",
+          "oklch(26.5% 0.02772 249.89)",
+          "oklch(38.0% 0.02772 249.89)",
+          "oklch(49.5% 0.02772 249.89)",
+          "oklch(61.0% 0.02772 249.89)",
+          "oklch(72.5% 0.02772 249.89)",
+          "oklch(84.0% 0.02772 249.89)",
+          "oklch(95.0% 0.02772 249.89)"
+        ]
+      },
+      "nav-active": {
+        "role": "neutral",
+        "displayName": "导航选中层",
+        "tonalRamp": [
+          "oklch(15.0% 0.05357 252.28)",
+          "oklch(26.5% 0.05357 252.28)",
+          "oklch(38.0% 0.05357 252.28)",
+          "oklch(49.5% 0.05357 252.28)",
+          "oklch(61.0% 0.05357 252.28)",
+          "oklch(72.5% 0.05357 252.28)",
+          "oklch(84.0% 0.05357 252.28)",
+          "oklch(95.0% 0.05357 252.28)"
+        ]
+      },
+      "good": {
+        "role": "secondary",
+        "displayName": "核验绿",
+        "tonalRamp": [
+          "oklch(15.0% 0.09515 161.51)",
+          "oklch(26.5% 0.09515 161.51)",
+          "oklch(38.0% 0.09515 161.51)",
+          "oklch(49.5% 0.09515 161.51)",
+          "oklch(61.0% 0.09515 161.51)",
+          "oklch(72.5% 0.09515 161.51)",
+          "oklch(84.0% 0.09515 161.51)",
+          "oklch(95.0% 0.09515 161.51)"
+        ]
+      },
+      "good-bg": {
+        "role": "secondary",
+        "displayName": "核验绿纸面",
+        "tonalRamp": [
+          "oklch(15.0% 0.01319 159.92)",
+          "oklch(26.5% 0.01319 159.92)",
+          "oklch(38.0% 0.01319 159.92)",
+          "oklch(49.5% 0.01319 159.92)",
+          "oklch(61.0% 0.01319 159.92)",
+          "oklch(72.5% 0.01319 159.92)",
+          "oklch(84.0% 0.01319 159.92)",
+          "oklch(95.0% 0.01319 159.92)"
+        ]
+      },
+      "warning": {
+        "role": "secondary",
+        "displayName": "缺口琥珀",
+        "tonalRamp": [
+          "oklch(15.0% 0.09808 71.76)",
+          "oklch(26.5% 0.09808 71.76)",
+          "oklch(38.0% 0.09808 71.76)",
+          "oklch(49.5% 0.09808 71.76)",
+          "oklch(61.0% 0.09808 71.76)",
+          "oklch(72.5% 0.09808 71.76)",
+          "oklch(84.0% 0.09808 71.76)",
+          "oklch(95.0% 0.09808 71.76)"
+        ]
+      },
+      "warning-bg": {
+        "role": "secondary",
+        "displayName": "缺口琥珀纸面",
+        "tonalRamp": [
+          "oklch(15.0% 0.02153 83.26)",
+          "oklch(26.5% 0.02153 83.26)",
+          "oklch(38.0% 0.02153 83.26)",
+          "oklch(49.5% 0.02153 83.26)",
+          "oklch(61.0% 0.02153 83.26)",
+          "oklch(72.5% 0.02153 83.26)",
+          "oklch(84.0% 0.02153 83.26)",
+          "oklch(95.0% 0.02153 83.26)"
+        ]
+      },
+      "danger": {
+        "role": "secondary",
+        "displayName": "读取错误红",
+        "tonalRamp": [
+          "oklch(15.0% 0.14613 23.92)",
+          "oklch(26.5% 0.14613 23.92)",
+          "oklch(38.0% 0.14613 23.92)",
+          "oklch(49.5% 0.14613 23.92)",
+          "oklch(61.0% 0.14613 23.92)",
+          "oklch(72.5% 0.14613 23.92)",
+          "oklch(84.0% 0.14613 23.92)",
+          "oklch(95.0% 0.14613 23.92)"
+        ]
+      },
+      "danger-bg": {
+        "role": "secondary",
+        "displayName": "读取错误红纸面",
+        "tonalRamp": [
+          "oklch(15.0% 0.01522 22.39)",
+          "oklch(26.5% 0.01522 22.39)",
+          "oklch(38.0% 0.01522 22.39)",
+          "oklch(49.5% 0.01522 22.39)",
+          "oklch(61.0% 0.01522 22.39)",
+          "oklch(72.5% 0.01522 22.39)",
+          "oklch(84.0% 0.01522 22.39)",
+          "oklch(95.0% 0.01522 22.39)"
+        ]
+      },
+      "focus": {
+        "role": "neutral",
+        "displayName": "键盘焦点蓝",
+        "tonalRamp": [
+          "oklch(15.0% 0.09175 250.61)",
+          "oklch(26.5% 0.09175 250.61)",
+          "oklch(38.0% 0.09175 250.61)",
+          "oklch(49.5% 0.09175 250.61)",
+          "oklch(61.0% 0.09175 250.61)",
+          "oklch(72.5% 0.09175 250.61)",
+          "oklch(84.0% 0.09175 250.61)",
+          "oklch(95.0% 0.09175 250.61)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "业务主标题",
+        "purpose": "路由标题；系统中文栈，无独立展示字。"
+      },
+      "title": {
+        "displayName": "面板标题",
+        "purpose": "证据分组与业务段落。"
+      },
+      "body": {
+        "displayName": "正文基准",
+        "purpose": "根字号与普通内容；实际界面另有更小标注。"
+      },
+      "navigation": {
+        "displayName": "侧栏导航",
+        "purpose": "六个只读 hash 路由。"
+      },
+      "label": {
+        "displayName": "操作与表格正文",
+        "purpose": "按钮、输入及表格。"
+      },
+      "metadata": {
+        "displayName": "条件说明",
+        "purpose": "来源、范围、分母、限制语。"
+      },
+      "fine": {
+        "displayName": "紧凑标记",
+        "purpose": "状态标签、表头与精简脚注，不取代状态文字。"
+      },
+      "metric": {
+        "displayName": "概览主值",
+        "purpose": "四项汇总数字；单位与分母保持较小。"
+      },
+      "code": {
+        "displayName": "代码内容",
+        "purpose": "报告编号等使用等宽栈；不是日志全体字形。"
+      }
+    },
+    "shadows": [
+      {
+        "name": "overlay",
+        "value": "0 16px 55px #14283f26",
+        "purpose": "已使用的 --shadow；用于原生报告模态。普通面板无阴影；源码还定义但未调用 toast。"
+      },
+      {
+        "name": "chart-tooltip",
+        "value": "0 5px 15px #14283f1a",
+        "purpose": "悬浮接收间隔提示。"
+      },
+      {
+        "name": "segment-selected",
+        "value": "0 1px 4px #182b4012",
+        "purpose": "A/B 分段按钮当前项；不是卡片抬升。"
+      }
+    ],
+    "motion": [
+      {
+        "name": "sidebar-drawer",
+        "value": "transform 180ms ease-out",
+        "purpose": "≤900px 移动侧栏进入/退出；减少动态时关闭。"
+      },
+      {
+        "name": "manual-refresh-confirmation",
+        "value": "saved 650ms cubic-bezier(.16,1,.3,1)",
+        "purpose": "手动成功刷新外圈从 0 0 0 4px #245d9c25 消退到 0 0 0 0 #245d9c00；自动安静刷新不播放，减少动态时关闭。"
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "wide-min",
+        "value": "1550px"
+      },
+      {
+        "name": "compact-max",
+        "value": "1150px"
+      },
+      {
+        "name": "drawer-max",
+        "value": "900px"
+      },
+      {
+        "name": "phone-max",
+        "value": "650px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "只读操作按钮",
+      "kind": "button",
+      "refersTo": "button",
+      "description": "默认操作外观；实际刷新、导出和预览逻辑由应用提供，示例无数据请求。",
+      "html": "<button class=\"ds-button\" type=\"button\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M20 7a8 8 0 1 0 0 10M20 3v5h-5\"/></svg><span>刷新数据</span></button>",
+      "css": ".ds-button{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;border:1px solid var(--line,#e1e7ef);border-radius:6px;background:var(--surface,#ffffff);color:var(--ink,#182b40);padding:7px 12px;font-size:12px;cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;}.ds-button svg{width:15px;height:15px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;}.ds-button:hover{background:var(--faint,#edf1f6);border-color:#c4cfdd}.ds-button:focus-visible{outline:3px solid var(--focus,#4f7eaf);outline-offset:3px;}.ds-button:disabled{opacity:.55;cursor:wait}.ds-button.ds-refreshed{animation:ds-saved 650ms cubic-bezier(.16,1,.3,1)}@keyframes ds-saved{0%{box-shadow:0 0 0 4px #245d9c25}100%{box-shadow:0 0 0 0 #245d9c00}}@media(prefers-reduced-motion:reduce){.ds-button.ds-refreshed{animation:none!important}}"
+    },
+    {
+      "name": "小号操作按钮",
+      "kind": "button",
+      "refersTo": "button-small",
+      "description": "图表数据表和报告行使用的紧凑外观；示例不绑定切换逻辑。",
+      "html": "<button class=\"ds-small-button\" type=\"button\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M3 10h18M9 4v16M3 15h18\"/></svg>数据表</button>",
+      "css": ".ds-small-button{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;border:1px solid var(--line,#e1e7ef);border-radius:6px;background:var(--surface,#ffffff);color:var(--ink,#182b40);padding:7px 12px;font-size:12px;cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;padding:5px 9px;min-height:30px;font-size:11px}.ds-small-button svg{width:15px;height:15px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;}.ds-small-button:hover{background:var(--faint,#edf1f6);border-color:#c4cfdd}.ds-small-button:focus-visible{outline:3px solid var(--focus,#4f7eaf);outline-offset:3px;}.ds-small-button:disabled{opacity:.55;cursor:wait}"
+    },
+    {
+      "name": "图标操作按钮",
+      "kind": "button",
+      "refersTo": "icon-button",
+      "description": "菜单/关闭类操作有明确可访问名称；示例不打开导航。",
+      "html": "<button class=\"ds-icon-button\" type=\"button\" aria-label=\"打开导航\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M4 6h16M4 12h16M4 18h16\"/></svg></button>",
+      "css": ".ds-icon-button{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;border:1px solid var(--line,#e1e7ef);border-radius:6px;background:var(--surface,#ffffff);color:var(--ink,#182b40);padding:7px 12px;font-size:12px;cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;padding:7px;min-width:36px}.ds-icon-button svg{width:15px;height:15px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;width:20px;height:20px}.ds-icon-button:hover{background:var(--faint,#edf1f6);border-color:#c4cfdd}.ds-icon-button:focus-visible{outline:3px solid var(--focus,#4f7eaf);outline-offset:3px;}.ds-icon-button:disabled{opacity:.55;cursor:wait}"
+    },
+    {
+      "name": "搜索输入框",
+      "kind": "input",
+      "refersTo": "search-control",
+      "description": "候选与日志共享外框聚焦样式，保留输入文字与名称。",
+      "html": "<label class=\"ds-search\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"10.5\" cy=\"10.5\" r=\"6.5\"/><path d=\"m16 16 5 5\"/></svg><input aria-label=\"搜索证券名称或代码\" placeholder=\"搜索名称或代码\"></label>",
+      "css": ".ds-search{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;border:1px solid var(--line,#e1e7ef);border-radius:6px;background:var(--surface,#ffffff);color:var(--ink,#182b40);padding:7px 12px;font-size:12px;cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;padding:0 10px;justify-content:flex-start;cursor:text}.ds-search svg{width:15px;height:15px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;color:var(--muted,#596b7e)}.ds-search input{font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;font-size:12px;min-height:35px;width:175px;border:0;outline:0;background:transparent;color:var(--ink,#182b40);caret-color:var(--blue,#245d9c)}.ds-search input::placeholder{color:var(--muted,#596b7e)}.ds-search:focus-within{outline:3px solid var(--focus,#4f7eaf);outline-offset:3px;outline-offset:2px}@media(max-width:650px){.ds-search{display:flex;min-width:160px}.ds-search input{width:100%}}"
+    },
+    {
+      "name": "原生日期控件",
+      "kind": "input",
+      "refersTo": "date-control",
+      "description": "日期限定报告；日志和配置路由由应用将其禁用。",
+      "html": "<label class=\"ds-date\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><rect x=\"3\" y=\"5\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M7 3v4m10-4v4M3 11h18m-13 4h2m4 0h2\"/></svg><input type=\"date\" aria-label=\"查看日期\"></label>",
+      "css": ".ds-date{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;border:1px solid var(--line,#e1e7ef);border-radius:6px;background:var(--surface,#ffffff);color:var(--ink,#182b40);padding:7px 12px;font-size:12px;cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;padding:7px 10px}.ds-date svg{width:15px;height:15px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;}.ds-date input{font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;padding:0;width:118px;min-width:0;border:0;color:var(--ink,#182b40);background:transparent;font-size:12px;color-scheme:light;caret-color:var(--blue,#245d9c)}.ds-date input:focus-visible{outline:3px solid var(--focus,#4f7eaf);outline-offset:3px;}@media(max-width:650px){.ds-date{display:flex;justify-content:flex-start}.ds-date input{width:100%}}"
+    },
+    {
+      "name": "导航当前项",
+      "kind": "nav",
+      "refersTo": "nav-item-active",
+      "description": "导航海军蓝承托选中层；aria-current 标记当前位置。",
+      "html": "<nav class=\"ds-nav\" aria-label=\"导航外观示例\"><a class=\"ds-nav-item\" href=\"#overview\" aria-current=\"page\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/></svg><span>监控总览</span></a></nav>",
+      "css": ".ds-nav{background:var(--navy,#182c43);padding:18px;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;}.ds-nav-item{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:7px;margin-bottom:5px;font-size:13px;color:var(--nav-ink,#becddd);text-decoration:none}.ds-nav-item svg{width:15px;height:15px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;width:18px;height:18px}.ds-nav-item:hover{background:#233950;color:#fff;text-decoration:none}.ds-nav-item[aria-current=\"page\"]{background:var(--nav-active,#2a415b);color:#fff}.ds-nav-item:focus-visible{outline:3px solid var(--focus,#4f7eaf);outline-offset:3px;}"
+    },
+    {
+      "name": "状态标签",
+      "kind": "chip",
+      "refersTo": "badge",
+      "description": "普通、合格、未通过、错误与真实留档样式；均为非交互说明，不是筛选。",
+      "html": "<span class=\"ds-badge\">未检查</span> <span class=\"ds-badge ds-good\">输入合格</span> <span class=\"ds-badge ds-warn\">未通过</span> <span class=\"ds-badge ds-danger\">ERROR</span> <span class=\"ds-badge ds-blue\">真实留档</span>",
+      "css": ".ds-badge{display:inline-flex;align-items:center;justify-content:center;gap:4px;font-size:10px;padding:2px 7px;border-radius:4px;background:var(--faint,#edf1f6);color:var(--muted,#596b7e);white-space:nowrap;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;}.ds-good{background:var(--good-bg,#edf7f1);color:var(--good,#237452)}.ds-warn{background:var(--warning-bg,#fff7e8);color:var(--warning,#895c1a)}.ds-danger{background:var(--danger-bg,#fff1f0);color:var(--danger,#a93a3a)}.ds-blue{background:var(--blue-soft,#edf3fa);color:var(--blue,#245d9c)}@media(forced-colors:active){.ds-badge{border:1px solid}}"
+    },
+    {
+      "name": "平面证据面板",
+      "kind": "card",
+      "refersTo": "panel",
+      "description": "外层只提供白纸面与细线；标题和内容拥有独立留白，不编造统计。",
+      "html": "<section class=\"ds-panel\"><header class=\"ds-panel-heading\"><div><h2>有效输入覆盖</h2><p>各项独立统计，不将缺失补为合格</p></div></header><div class=\"ds-panel-body\">尚无输入覆盖记录</div></section>",
+      "css": ".ds-panel{background:var(--surface,#ffffff);color:var(--ink,#182b40);border:1px solid var(--line,#e1e7ef);border-radius:var(--radius,12px);min-width:0;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;}.ds-panel-heading{padding:21px 23px 0;display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.ds-panel-heading h2{margin:0;font-size:16px;font-weight:650;text-wrap:balance}.ds-panel-heading p{margin:4px 0 0;color:var(--muted,#596b7e);font-size:11px}.ds-panel-body{padding:20px 23px;font-size:14px}@media(max-width:1150px){.ds-panel-heading{padding:19px 18px 0}.ds-panel-body{padding:19px 18px}}@media(max-width:650px){.ds-panel-heading{padding:18px 17px 0}.ds-panel-body{padding:18px 17px}}"
+    },
+    {
+      "name": "引擎分段按钮",
+      "kind": "button",
+      "description": "A/B 共享风格，当前项白底微阴影；此处是静态选中态示例，不实现引擎逻辑。",
+      "html": "<div class=\"ds-segmented\" role=\"group\" aria-label=\"选择研究引擎\"><button type=\"button\" aria-pressed=\"true\">引擎 A</button><button type=\"button\" aria-pressed=\"false\">引擎 B</button></div>",
+      "css": ".ds-segmented{display:inline-flex;background:#e8edf4;padding:3px;border-radius:7px;gap:3px;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;}.ds-segmented button{font:inherit;border:0;background:transparent;color:var(--muted,#596b7e);padding:6px 13px;border-radius:5px;font-size:12px;min-height:32px;cursor:pointer}.ds-segmented button[aria-pressed=\"true\"]{background:var(--surface,#ffffff);color:var(--ink,#182b40);box-shadow:0 1px 4px #182b4012}.ds-segmented button:focus-visible{outline:3px solid var(--focus,#4f7eaf);outline-offset:3px;}"
+    },
+    {
+      "name": "资格提示",
+      "kind": "custom",
+      "refersTo": "notice-warning",
+      "description": "分别标注报告输入与验收；此例显示待核验/无记录，不伪造通过。",
+      "html": "<div class=\"ds-notice\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"m10 4-8 14a2 2 0 0 0 2 3h16a2 2 0 0 0 2-3L14 4a2.3 2.3 0 0 0-4 0Z\"/><path d=\"M12 9v4m0 4h.01\"/></svg><div><strong>报告输入待核验 · 尚无开盘验收记录</strong><p>输入状态与独立开盘验收分别展示，均不代表策略收益已通过验证。</p></div><a class=\"ds-notice-link\" href=\"#health\">检查数据记录</a></div>",
+      "css": ".ds-notice{display:flex;gap:12px;align-items:flex-start;background:var(--warning-bg,#fff7e8);border:1px solid #ead7b4;padding:14px 17px;border-radius:8px;font-family:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;line-height:1.6;}.ds-notice>svg{width:15px;height:15px;flex:0 0 auto;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;color:var(--warning,#895c1a);width:18px;height:18px;margin-top:2px}.ds-notice strong{display:block;color:#71501d;font-size:12px}.ds-notice p{color:#71501d;font-size:11px;margin:3px 0 0;max-width:95ch}.ds-notice-link{display:inline-flex;align-items:center;gap:5px;color:var(--blue,#245d9c);text-decoration:none;text-underline-offset:4px;margin-left:auto;flex-shrink:0;align-self:center;font-size:11px}.ds-notice-link:hover{text-decoration:underline}.ds-notice-link:focus-visible{outline:3px solid var(--focus,#4f7eaf);outline-offset:3px;}.ds-notice.ds-info{background:var(--blue-soft,#edf3fa);border-color:#cfdeef}.ds-info strong,.ds-info p,.ds-info>svg{color:var(--blue,#245d9c)}@media(max-width:650px){.ds-notice{padding:13px;gap:9px;flex-wrap:wrap}.ds-notice>div{flex:1;min-width:0}.ds-notice-link{margin-left:27px}}"
+    }
+  ],
+  "narrative": {
+    "northStar": "证据优先的研究运营台",
+    "overview": "这是现有本机研究工具的延伸，不是交易终端重设计。视觉继承邮件预览的海军墨色、研究蓝与明亮纸面，也保留已保存的侧栏导航壳。安静、克制、可追溯的气质来自清楚的分组、细分隔线和开放留白，不来自行情兴奋感、装饰图像或营销式大字。\n\n信息的可信条件与信息本身同等重要：服务存活、报告输入合格、独立开盘验收是不同状态；所选日期的数据与当前服务/配置也必须分开。蓝色组织操作与证据，琥珀色让数据缺口可见，不能把“没有记录”包装成“没有信号”。这一视觉约束延续 `PRODUCT.md` 的只读、真实数据优先原则；具体首屏编排仍归 `.impeccable/monitor.surface.md`，不扩成所有未来页面的固定模板。",
+    "keyCharacteristics": [
+      "深海军蓝导航，冷日光底色，白色平面证据容器。",
+      "中文系统字体、紧凑标注、克制的业务标题和数字层级。",
+      "状态文字与颜色并用，缺失值、真实零值和未知状态明确区分。",
+      "真实接收间隔折线与原始表格共享记录，不伪造市场或收益曲线。",
+      "桌面横向工作台在窄屏变为单列，保留键盘路径与只读边界。"
+    ],
+    "rules": [
+      {
+        "name": "The Separate Verdicts Rule",
+        "body": "服务运行、报告输入、独立开盘验收各自表达结论；任何一处绿色都不能替其他两处作结论。",
+        "section": "colors"
+      },
+      {
+        "name": "The Evidence Blue Rule",
+        "body": "蓝色表示操作与证据，不表示股票方向、收益或两个引擎的优劣。",
+        "section": "colors"
+      },
+      {
+        "name": "The Qualification Stays With the Number Rule",
+        "body": "数字旁保留单位、分母、时间和限制语；评分不是概率，输入覆盖不是收益置信区间。",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat Evidence Rule",
+        "body": "常态证据容器用底色与细线分组；阴影只表达覆盖层、浮动提示或当前分段选择，不把所有卡片抬起来。",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** 延续现成导航壳和邮件预览的海军墨、研究蓝与日光纸面；用已提取 token 而不是重新命名一套主题。",
+      "**Do** 把服务、报告输入、独立验收分开标注，把所选日期和当前运行状态分开标注。",
+      "**Do** 在数字旁保留单位、分母、截止时间和资格条件；缺失显示破折号或未记录，真实零值才显示 0。",
+      "**Do** 保持接收图与原始表同源，保留键盘逐条查看和 2 秒检查线的准确含义。",
+      "**Do** 沿用平面面板、细分隔线、局部滚动与 16px 手机侧边距，保留窄屏关键说明。",
+      "**Do** 保留清楚的焦点、文字状态、减少动态和强制颜色适配；导出与预览继续只读。"
+    ],
+    "donts": [
+      "**Don't** 把接收间隔画成股价/收益，把研究分写成概率，或把输入覆盖解释为收益置信区间。",
+      "**Don't** 用演示名单、估算走势或 0 填充缺失的真实报告，也不把零候选当作全市场无信号。",
+      "**Don't** 用一个绿色状态统称服务、输入和开盘验收全部通过；任务勾号也不是邮件投递成功凭证。",
+      "**Don't** 为普通面板添加常态悬浮阴影、抬升动效或新增装饰图像，覆盖现成克制的运营台世界。",
+      "**Don't** 从只读页面引入策略编辑、采集启动/停止、自动交易、凭据展示或正式邮件发送。",
+      "**Don't** 将未被渲染路径使用的实心 primary 按钮/ toast、单次品牌英文微字或 sidecar 合成色阶升级为未来界面的规范。"
+    ]
+  }
+}

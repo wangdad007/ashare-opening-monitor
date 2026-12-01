@@ -1,0 +1,64 @@
+{
+  "provider": "demo",
+  "data_dir": "data",
+  "reports_dir": "reports",
+  "poll_seconds": 1,
+  "max_quote_age_seconds": 60,
+  "min_market_coverage": 0.9,
+  "min_listing_days": 60,
+  "min_amount": 10000000,
+  "min_confidence": 0.6,
+  "a_threshold": 62,
+  "b_threshold": 60,
+  "a_min_gain_pct": 2.0,
+  "a_min_volume_ratio": 2.0,
+  "b_min_volume_ratio": 1.3,
+  "b_max_gain_pct": 5.0,
+  "min_limit_space_pct": 1.5,
+  "b_min_limit_space_pct": 2.0,
+  "max_pullback_pct": 2.5,
+  "max_candidates": 30,
+  "min_sector_members": 3,
+  "follow_success_pct": 3.0,
+  "ignored_concepts": [
+    "融资融券",
+    "沪股通",
+    "深股通",
+    "MSCI概念",
+    "标普概念",
+    "创业板",
+    "科创板",
+    "北交所"
+  ],
+  "gateway": {
+    "url_env": "MARKET_GATEWAY_URL",
+    "token_env": "MARKET_GATEWAY_TOKEN",
+    "min_request_interval": 1.0,
+    "timeout": 20
+  },
+  "tushare": {
+    "token_env": "TUSHARE_TOKEN",
+    "min_request_interval": 0.6,
+    "timeout": 15,
+    "batch_size": 300,
+    "minute_label": "UNCONFIRMED",
+    "reference_file": "data/reference.json"
+  },
+  "email": {
+    "enabled": false,
+    "ssl": true,
+    "port": 465
+  },
+  "score_seconds": 5,
+  "kaipanla": {
+    "workers": 4,
+    "scan_timeout": 3,
+    "detail_interval": 0.3,
+    "quote_batch_size": 300,
+    "quote_refresh_seconds": 10,
+    "minute_refresh_seconds": 30,
+    "watch_min_gain_pct": 0.5,
+    "reference_file": "data/reference.json",
+    "vendor_universe_file": "reports/market-universe-20261130.json"
+  }
+}
