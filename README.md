@@ -64,6 +64,23 @@ python3 -m ashare_monitor.web --port 8766 --runtime-dir "/已有的运行目录"
 
 前端源码位于 `ashare_monitor/web_static/`，只读 HTTP 接口为 `ashare_monitor/web.py`。
 
+## 构建安装包与兼容性验证
+
+业务运行仍不需要第三方 Python 库；下面的工具仅用于构建与验证，放在独立虚拟环境中，不升级 macOS 自带 Python 的全局库。
+
+```sh
+python3 -m venv .venv                       # 也可用 python3.12 创建
+.venv/bin/python -m pip install -r requirements-build.txt
+.venv/bin/python -m build --wheel --no-isolation --outdir dist
+.venv/bin/python -I scripts/verify_package.py dist/ashare_opening_monitor-1.0.0-py3-none-any.whl
+```
+
+`--no-isolation` 只在上述已安装构建依赖的 `.venv` 内使用；不要交给系统旧版 setuptools 构建。默认 `python -m build --wheel` 也可使用其自身的构建隔离。
+
+验证脚本检查元数据、前端资源和两个控制台入口，再创建全新临时环境，从源码目录之外安装 wheel 并运行合成演示、两封本地预览及只读网页 HTTP 检查。不会采集真实行情、读写生产数据库或发送邮件。wheel 安装不代替现有运行配置；实际使用时可指定 `--config` 或 `--runtime-dir`。
+
+PDF 工具、检查器解析模块、zsh、代理与浏览器自动化的处理见 [兼容性说明](docs/COMPATIBILITY.md)。
+
 ## 已实现
 
 - **引擎 A**：早盘价格 / 斜率 / 持续拉升 / 回落、同窗累计与单分钟量比、MA5/MA10 与标准化量趋势、概念共振、资金、流通市值 / 筹码、带来源的催化，六项独立 100 分评分。

@@ -1,0 +1,4 @@
+# Build/verification tools only; the application itself has no third-party dependencies.
+build>=1.2,<2
+setuptools>=61
+wheel>=0.41
