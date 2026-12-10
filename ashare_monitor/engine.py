@@ -210,10 +210,15 @@ def prepare_anchors(snapshot, day, cutoff, store=None):
         if previous_day is None and snapshot.get('trading_dates'):
             prior_dates = [d for d in snapshot['trading_dates'] if d < day]
             previous_day = max(prior_dates) if prior_dates else None
-        if latest is None or (latest < day and previous_day is not None and previous_day in verified_days):
+        can_use_states = latest is None or (latest < day and previous_day in verified_days)
+        if can_use_states:
             states = store.get_anomaly_states()
-        else:
+        # A legacy S2 floor cannot tell whether a previous notice also reset S3.
+        # Replay as of `day` instead, unless only externally seeded states exist.
+        if not can_use_states or any('s3_reset_day' not in s for s in (states or {}).values()):
             notices = [n for n in store.get_official_notices() if n['day'] < day]
+            if notices:
+                states = None
     return precompute_market_anchors(dict(snapshot, stocks=stocks, indexes=indexes), day, states=states, official_notices=notices, verified_days=verified_days)
 
 

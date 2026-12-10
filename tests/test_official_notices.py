@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from ashare_monitor.common import DataError
 from ashare_monitor.official_notices import (fetch_official_day, parse_sse_daily, parse_sse_severe,
-    parse_szse_daily, reconcile_day, sync_notices_to_store, SZ_HEADS)
+    parse_szse_daily, reconcile_day, sync_notices_to_store, OfficialNotice, SZ_HEADS)
 from ashare_monitor.storage import Store
 
 CACHE = Path(__file__).resolve().parents[1] / 'reports/formula-verification-202610/cache'
@@ -76,6 +76,58 @@ class OfficialNotices(unittest.TestCase):
         self.assertEqual(recon['tp'],2)
         self.assertEqual(recon['extra'],[('600825.SH','S3-')])
         self.assertGreater(recon['fn'],0)
+
+    def test_sync_rebuilds_separate_s2_and_s3_floors(self):
+        code = '600664.SH'
+        dates = ['2026-07-22', '2026-07-23', '2026-07-24', '2026-07-27']
+        notices = {day: [OfficialNotice(day, code, rule, '测试', dates[0], day, None, 'fixture', '')]
+                   for day, rule in zip(dates[1:3], ('S2+', 'S1+'))}
+        self.store.save_anomaly_state(dict(code=code, sev_reset_day=dates[2]))
+        with patch('ashare_monitor.official_notices.fetch_official_day', side_effect=lambda d, *_: notices[d]):
+            sync_notices_to_store(self.store, dates[1:2], offline=True, trading_dates=dates)
+            state = self.store.get_anomaly_states()[code]
+            self.assertEqual((state['sev_reset_day'], state['s3_reset_day']), (dates[2], ''))
+            sync_notices_to_store(self.store, dates[2:3], offline=True, trading_dates=dates)
+        state = self.store.get_anomaly_states()[code]
+        self.assertEqual((state['sev_reset_day'], state['s1_reset_day'], state['s3_reset_day']),
+                         (dates[2], dates[3], dates[3]))
+
+    def test_prepare_anchors_replays_legacy_state_only_with_prior_notices(self):
+        from ashare_monitor.common import at
+        from ashare_monitor.engine import prepare_anchors
+        from ashare_monitor.providers.demo import DEMO_DAY, demo_snapshot
+
+        snap = demo_snapshot()
+        snap['mode'] = 'live'
+        code, previous = '600664.SH', snap['trading_dates'][-2]
+        stock = dict(snap['stocks'][9], code=code, exchange='SH')
+        snap['stocks'] = [stock]
+        legacy = dict(code=code, sev_reset_day=DEMO_DAY)
+        self.store.save_anomaly_state(legacy)
+
+        def anchored():
+            return prepare_anchors(snap, DEMO_DAY, at(DEMO_DAY, '09:30:00'), self.store).stocks[code]
+
+        # No notices: keep the externally seeded legacy floor for both groups.
+        self.assertEqual([w.start_day for w in anchored().s3_anchors], [DEMO_DAY])
+        # The immediately preceding session is verified, so the old fast path
+        # would reuse its persisted S2/S3 floor and miss the cross-S2 window.
+        notice = OfficialNotice(previous, code, 'S2+', '测试', snap['trading_dates'][-11], previous,
+                                101., 'fixture', '')
+        with patch('ashare_monitor.official_notices.fetch_official_day', return_value=[notice]):
+            sync_notices_to_store(self.store, [previous], offline=True, trading_dates=snap['trading_dates'])
+        self.store.save_anomaly_state(legacy)
+        result = anchored()
+        self.assertEqual([w.start_day for w in result.s2_anchors], [DEMO_DAY])
+        self.assertEqual(len(result.s3_anchors), 30)
+        self.assertIn(previous, [w.start_day for w in result.s3_anchors])
+        self.assertEqual(self.store.get_anomaly_states()[code], legacy)  # Read path does not rewrite the DB.
+
+        # An explicitly blank V3 floor is not legacy; don't replay it.
+        self.store.save_anomaly_state(dict(legacy, s3_reset_day=''))
+        with patch.object(self.store, 'get_official_notices', wraps=self.store.get_official_notices) as load:
+            self.assertEqual(len(anchored().s3_anchors), 30)
+            load.assert_not_called()
 
     def test_source_failure_is_atomic(self):
         with tempfile.TemporaryDirectory() as folder, patch('ashare_monitor.official_notices.urlopen') as network:

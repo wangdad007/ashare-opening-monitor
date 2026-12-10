@@ -125,6 +125,7 @@ class AnomalyState:
     s1_reset_day: str = ''
     a1_plus_days: list[tuple[str, str]] = field(default_factory=list)
     a1_minus_days: list[tuple[str, str]] = field(default_factory=list)
+    s3_reset_day: str = ''
 
 
 def apply_daily_resets(state: AnomalyState, day: str, next_trade_day: str, triggered_rules_with_starts):
@@ -141,6 +142,11 @@ def apply_daily_resets(state: AnomalyState, day: str, next_trade_day: str, trigg
         state.a1_minus_days.clear()
     if rules.keys() & {'S2+', 'S2-', 'S3+', 'S3-', 'S4'}:
         state.sev_reset_day = max(state.sev_reset_day, next_trade_day)
+    # 600664: a subsequent S3 interval crosses a prior S2. On the other
+    # hand, cases with intervening S1 (603137/603221/600825) do not carry
+    # the earlier returns into another S3. Keep the 30-day floor separate.
+    if rules.keys() & {'S1+', 'S1-', 'S3+', 'S3-', 'S4'}:
+        state.s3_reset_day = max(state.s3_reset_day, next_trade_day)
     return state
 
 
@@ -284,18 +290,19 @@ def _windows(history, i, day, ordinal, index_pre, floor, width):
 
 
 def _turnover_windows(history, i, day, ordinal, floor):
-    result = []
     missing = _last_unknown(history, ordinal)
-    for length in range(1, min(3, i - 4) + 1):
-        j = i - length + 1
-        start = history.days[j] if j < i else day
-        if start < floor or history.ranks[j-5] <= missing or (j < i and ordinal - history.ranks[j] >= 3):
-            break
-        prior = history.turnover[j-5:j]
-        current = history.turnover[j:i]
-        if None not in prior and None not in current and sum(prior) > 0:
-            result.append(TurnoverWindow(start, length, sum(current), sum(prior) / 5))
-    return tuple(result)
+    length = 3
+    j = i - length + 1
+    if j < 5 or ordinal - history.ranks[j] >= length:
+        return ()
+    start = history.days[j]
+    if start < floor or history.ranks[j-5] <= missing:
+        return ()
+    prior = history.turnover[j-5:j]
+    current = history.turnover[j:i]
+    if None not in prior and None not in current and sum(prior) > 0:
+        return (TurnoverWindow(start, length, sum(current), sum(prior) / 5),)
+    return ()
 
 
 def _a2(candidates, today):
@@ -310,6 +317,23 @@ def _a2(candidates, today):
 
 def _s1_prior(queue, day, rank, floor):
     return tuple(sorted((d, s) for d, s in queue if floor <= d < day and d in rank and rank[day] - rank[d] < 10))
+
+
+def _price_cutoff(threshold):
+    # Exchange notices at 19.998459% and 99.999882% reach 20% and 100%.
+    # Half-up at two decimal places is equivalent to these signed raw cutoffs.
+    return threshold - (.005 if threshold > 0 else -.005)
+
+
+def _replay_price_hit(history, i, w, deviation, threshold):
+    cutoff = _price_cutoff(threshold)
+    if abs(deviation - cutoff) < EPS:
+        stock = Fraction(1)
+        for close, pre in history.price_ratios[i+1-w.valid_days_in_window:i+1]:
+            stock *= Fraction(str(close)) / Fraction(str(pre))
+        deviation = (stock - Fraction(str(history.index_closes[i])) / Fraction(str(w.i_prev))) * 100
+        cutoff = Fraction(str(cutoff))
+    return deviation >= cutoff if threshold > 0 else deviation <= cutoff
 
 
 def replay_stock_state(stock, day, rank, index_daily, official_notices=(), *, history=None, verified_days=()):
@@ -332,13 +356,13 @@ def replay_stock_state(stock, day, rank, index_daily, official_notices=(), *, hi
         if rules is None:
             i, r = loc[d], rank[d]
             rules = {}
-            for width, floor, group in ((3, state.ord_reset_day, 'A1'), (30, state.sev_reset_day, 'S')):
-                windows = _windows(history, i, d, r, history.index_pres[i], floor, width)
-                for w in windows:
+            for width, floor, group in ((3, state.ord_reset_day, 'A1'),
+                                        (10, state.sev_reset_day, 'S2'),
+                                        (30, state.s3_reset_day, 'S3')):
+                for w in _windows(history, i, d, r, history.index_pres[i], floor, width):
                     deviation = (history.factors[i] * w.f_hist - history.index_closes[i] / w.i_prev) * 100
-                    for rule, (n, threshold) in PRICE_RULES.items():
-                        if rule.startswith(group) and w.valid_days_in_window <= n and r - rank[w.start_day] < n and (
-                                deviation >= threshold - EPS if threshold > 0 else deviation <= threshold + EPS):
+                    for rule, (_, threshold) in PRICE_RULES.items():
+                        if rule.startswith(group) and _replay_price_hit(history, i, w, deviation, threshold):
                             rules.setdefault(rule, w.start_day)
             turn = _a2(_turnover_windows(history, i, d, rank[d], state.ord_reset_day), history.turnover[i])
             if turn:
@@ -390,12 +414,14 @@ def precompute_market_anchors(snapshot, day=None, *, states=None, official_notic
         if state is None:
             state = replay_stock_state(stock, day, rank, idx, notices_by_code.get(code, ()), history=history, verified_days=verified_days)
         elif isinstance(state, dict):
-            state = AnomalyState(**dict({'code': code}, **state))
+            # Old persisted states combined S2/S3. Keep their conservative floor
+            # until official notices can be resynced and the state rebuilt.
+            state = AnomalyState(**{'code': code, 's3_reset_day': state.get('sev_reset_day', ''), **state})
         i, r = len(history.days), rank[day]
         ip = index_pres[benchmark]
         ordinary = _windows(history, i, day, r, ip, state.ord_reset_day, 3)
-        long = _windows(history, i, day, r, ip, state.sev_reset_day, 30)
-        short = long[:next((j for j,w in enumerate(long) if r - rank[w.start_day] >= 10), len(long))]
+        long = _windows(history, i, day, r, ip, state.s3_reset_day, 30)
+        short = _windows(history, i, day, r, ip, state.sev_reset_day, 10)
         up = quote.get('upper_limit') or float(calc_limit_up_price(pre))
         down = quote.get('lower_limit') or float(calc_limit_down_price(pre))
         result.stocks[code] = StockAnchor(code, benchmark, pre, up, down,
@@ -411,24 +437,25 @@ def _scan(windows, factor, index, up, down, a, price):
     """One traversal: tightest reverse bound and shortest qualifying window per side."""
     high, low = float('inf'), -float('inf')
     hit_high = hit_low = bound_high = bound_low = None
+    upper, lower = _price_cutoff(up), _price_cutoff(down)
     for w in windows:
         f, benchmark = w.f_hist, index / w.i_prev
-        p, n = (benchmark + up) / f, (benchmark - down) / f
+        p, n = (benchmark + upper / 100) / f, (benchmark + lower / 100) / f
         if p < high:
             high, bound_high = p, w
         if n > low:
             low, bound_low = n, w
         if hit_high is None and factor >= p - EPS:
-            if factor > p + EPS or Fraction(str(price)) >= _exact_boundary(a, w, index, up * 100):
+            if factor > p + EPS or Fraction(str(price)) >= _exact_boundary(a, w, index, upper):
                 hit_high = w
         if hit_low is None and factor <= n + EPS:
-            if factor < n - EPS or Fraction(str(price)) <= _exact_boundary(a, w, index, -down * 100):
+            if factor < n - EPS or Fraction(str(price)) <= _exact_boundary(a, w, index, lower):
                 hit_low = w
     return (high, bound_high, hit_high), (low, bound_low, hit_low)
 
 
 def _scenario_bound(windows, index, threshold):
-    vals = (((index / w.i_prev + threshold / 100) / w.f_hist, w) for w in windows)
+    vals = (((index / w.i_prev + _price_cutoff(threshold) / 100) / w.f_hist, w) for w in windows)
     return (min if threshold > 0 else max)(vals, key=lambda pair: pair[0])
 
 
@@ -448,7 +475,7 @@ def _reverse_fields(bound, anchor, window, index, threshold, scenario=None):
     if abs(cents - round(cents)) < 1e-7:
         # A floating result arbitrarily close to a cent must not move the safe
         # tick by one cent. Use rational arithmetic for these rare ties only.
-        exact = _exact_boundary(anchor, window, index, threshold, scenario)
+        exact = _exact_boundary(anchor, window, index, _price_cutoff(threshold), scenario)
         n, d = (exact * 100).as_integer_ratio()
         safe_ticks = -(-n // d) - 1 if positive else n // d + 1
         return float(exact), safe_ticks / 100
@@ -516,9 +543,9 @@ def evaluate_intraday_batch(precomputed, quotes, indexes, config=None):
         if not _positive(price):
             continue
         index, factor = index_values[a.benchmark_code], price / a.pre_close
-        a1 = _scan(a.a1_anchors, factor, index, .2, .2, a, price)
-        s2 = _scan(a.s2_anchors, factor, index, 1., .5, a, price)
-        s3 = _scan(a.s3_anchors, factor, index, 2., .7, a, price)
+        a1 = _scan(a.a1_anchors, factor, index, 20., -20., a, price)
+        s2 = _scan(a.s2_anchors, factor, index, 100., -50., a, price)
+        s3 = _scan(a.s3_anchors, factor, index, 200., -70., a, price)
         ord_events, sev_events = [], []
         for i, sign, prior in ((0, '+', a.s1_plus_prior), (1, '-', a.s1_minus_prior)):
             for family, scan, windows, threshold, events in (

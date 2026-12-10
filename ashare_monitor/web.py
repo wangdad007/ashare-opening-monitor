@@ -51,7 +51,7 @@ ALERT_FIELDS = ('rule','primary_rule','alert_status','triggered','start','end','
 SCENARIO_FIELDS = ('index_change_pct', 'trigger_price', 'safe_price', 'limit_up_triggers', 'limit_down_triggers')
 NOTICE_FIELDS = ('day', 'code', 'rule', 'name', 'start', 'end', 'pct', 'source', 'excerpt')
 CATCH_ALL_FIELDS = ('day', 'code', 'rule', 'name', 'source', 'excerpt')
-RESET_FIELDS = ('ord_reset_day', 'sev_reset_day', 's1_reset_day')
+RESET_FIELDS = ('ord_reset_day', 'sev_reset_day', 's1_reset_day', 's3_reset_day')
 JOB_NAMES = ('prepared', 'premarket_brief', 'official_reconcile', 'opening_stream', 'checkpoint_0933',
              'frozen_0935', 'mail_attempted', 'evaluated', 'opening_acceptance')
 JOB_FIELDS = ('status', 'at', 'started_at', 'preview_completed_at', 'checked_at', 'report_id', 'stocks', 'rows')
@@ -400,6 +400,7 @@ class Dashboard:
         states = []
         for row in db.execute('SELECT code,payload FROM anomaly_states'):
             raw = json.loads(row['payload'])
+            raw.setdefault('s3_reset_day', raw.get('sev_reset_day'))
             plus, minus = pairs(raw.get('a1_plus_days')), pairs(raw.get('a1_minus_days'))
             count = max(len(plus), len(minus))
             states.append(dict(pick(raw, RESET_FIELDS), code=row['code'], a1_plus_days=plus, a1_minus_days=minus,

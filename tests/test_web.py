@@ -355,6 +355,19 @@ class HttpTests(DashboardTests):
         self.assertEqual(len(dates), 120)
         self.assertEqual(dates, sorted(set(dates), reverse=True))
 
+    def test_notice_state_has_independent_s3_reset_with_legacy_fallback(self):
+        day = "2026-12-10"
+        for code, fields in (("600001.SH", {"s3_reset_day": "2026-12-01"}),
+                             ("600002.SH", {"s3_reset_day": ""}), ("600003.SH", {})):
+            self.store.save_anomaly_state(dict(code=code, sev_reset_day=day, **fields))
+        result = self.payload(f"/api/notices?day={day}")
+        self.assertEqual({s["code"]: s["s3_reset_day"] for s in result["states"]}, {
+            "600001.SH": "2026-12-01", "600002.SH": "", "600003.SH": day})
+        with self.request("/app.js") as response:
+            script = response.read().decode("utf-8")
+        self.assertIn("'ord_reset_day','sev_reset_day','s1_reset_day','s3_reset_day'", script)
+        self.assertIn("'S2 清零日','S1 清零日','S3 清零日'", script)
+
     def test_official_notices_reconciliation_and_state_sorting(self):
         day = "2026-12-10"
         secret = {"private_raw_payload": "VENDOR_SECRET"}

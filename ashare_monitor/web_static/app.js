@@ -364,10 +364,10 @@ function stateRows(data) {
   const days = entries => entries.map(([day])=>day).join('、') || '—';
   const rows = data.states.map(s=>[
     `<strong class="code">${esc(s.code)}</strong>`,s1Value(s.s1_plus_count),s1Value(s.s1_minus_count),
-    ...['ord_reset_day','sev_reset_day','s1_reset_day'].map(k=>esc(s[k] || '—')),
+    ...['ord_reset_day','sev_reset_day','s1_reset_day','s3_reset_day'].map(k=>esc(s[k] || '—')),
     `<div class="state-days"><div>正 ${esc(days(s.a1_plus_days))}</div><div>负 ${esc(days(s.a1_minus_days))}</div></div>`
   ]);
-  return `<p class="data-count panel-body">显示 ${number(rows.length)} 只 · 按 S1 进度、清零日与证券代码排序，最多 500 只</p>${evidenceTable(['证券代码','S1 正向','S1 负向','普通异动清零日','严重异动清零日','S1 清零日','有效 A1 触发日'],rows,'个股异动状态台账')}`;
+  return `<p class="data-count panel-body">显示 ${number(rows.length)} 只 · 按 S1 进度、清零日与证券代码排序，最多 500 只</p>${evidenceTable(['证券代码','S1 正向','S1 负向','普通异动清零日','S2 清零日','S1 清零日','S3 清零日','有效 A1 触发日'],rows,'个股异动状态台账')}`;
 }
 function noticesView(data) {
   const s = data.status;

@@ -1,11 +1,12 @@
 import unittest
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 from ashare_monitor.anomaly import (
     AnomalyState, apply_daily_resets, build_calendar_rank, build_premarket_brief,
     calc_limit_down_price, calc_limit_up_price, check_stock_eligibility, evaluate_intraday_batch,
-    highest_safe_price_below, lowest_safe_price_above, precompute_market_anchors,
+    highest_safe_price_below, lowest_safe_price_above, precompute_market_anchors, replay_stock_state,
 )
 from ashare_monitor.common import DataError, at, load_config
 from ashare_monitor.engine import run_engines
@@ -16,6 +17,26 @@ CFG = Path(__file__).resolve().parents[1] / 'config.json'
 
 def events(result):
     return {e['rule']: e for key in ('severe_alerts','ordinary_alerts') for item in result[key] for e in item['events']}
+
+
+def observed_close(code, bars, state=None, volumes=None, float_shares=None):
+    """Minimal EOD snapshot from (date, pre, close, index pre, index close) rows."""
+    dates = [d for d, *_ in bars]
+    benchmark = '000002.SH' if code.endswith('.SH') else '399107.SZ'
+    volumes = volumes or {}
+    stock_rows = [dict(date=d, pre_close=p, close=c, volume=volumes.get(d), free_float_shares=float_shares)
+                  if p is not None else dict(date=d, suspended=True) for d,p,c,_,_ in bars[:-1]]
+    day, pre, price, index_pre, index_close = bars[-1]
+    indexes = {k:dict(pre_close=1000., price=1000.) for k in ('000002.SH','399107.SZ')}
+    indexes[benchmark] = dict(pre_close=index_pre, price=index_close,
+                              daily=[dict(date=d,pre_close=ip,close=ic) for d,_,_,ip,ic in bars[:-1] if ip is not None])
+    stock = dict(code=code,market='MAIN', daily=stock_rows, free_float_shares=float_shares, quote=dict(pre_close=pre))
+    if state is not None:
+        stock['anomaly_state'] = state
+    market = dict(day=day, trading_dates=dates, stocks=[stock], indexes=indexes)
+    quotes = {code:dict(price=price,volume=volumes.get(day))}
+    anchors = precompute_market_anchors(market)
+    return events(evaluate_intraday_batch(anchors,quotes,indexes,{'push_near_trigger':False,'index_scenarios':[]}))
 
 
 class AnomalyRules(unittest.TestCase):
@@ -161,15 +182,97 @@ class AnomalyRules(unittest.TestCase):
             (lowest_safe_price_above,'8.499','8.50')):
             self.assertEqual(fn(Decimal(value)),Decimal(expected))
         self.history(1,11.)
-        self.idx['price']=1010.
+        self.idx['price']=1010.05  # exact +19.995 pp half-up cutoff
         ev = self.result(price=11.)['A1+']
         self.assertTrue(ev['triggered'] and ev['near_boundary'])
         self.assertEqual(ev['trigger_price'],11.)
         self.assertEqual(ev['safe_price'],10.99)
-        self.idx['price']=1010.00000001
+        self.idx['price']=1010.05000001
         above = self.result(price=11.)['A1+']
         self.assertEqual(above['safe_price'],11.)
         self.assertFalse(above['triggered'] or above['limit_up_triggers'])
+
+    def test_official_ex_rights_000539(self):
+        # SZSE jy260722.txt: 07-20~07-22 +21.00%; 07-21 ex-dividend.
+        bars = [('2026-07-20', 5.31, 5.84, 2547.0334, 2513.0615),
+                ('2026-07-21', 5.82, 6.05, 2513.0615, 2603.1524),
+                ('2026-07-22', 6.05, 6.46, 2603.1524, 2574.3964)]
+        result = observed_close('000539.SZ',bars,{})['A1+']
+        self.assertEqual(result['start'],'2026-07-20')
+        self.assertAlmostEqual(result['deviation_pct'],21.0010079789,places=9)
+        bars[1] = ('2026-07-21', 5.84, 6.05, 2513.0615, 2603.1524)
+        self.assertNotAlmostEqual(observed_close('000539.SZ',bars,{})['A1+']['deviation_pct'],21.00,places=2)
+
+    def test_official_rounding_changes_shortest_a1_window(self):
+        # SZSE jy260922.txt: 000560 +20.00% from 09-21, not the 3-day suffix.
+        bars = [('2026-09-18',2.82,2.90,2585.968,2629.1492),
+                ('2026-09-21',2.90,3.19,2629.1492,2656.6296),
+                ('2026-09-22',3.19,3.51,2656.6296,2656.3878)]
+        result = observed_close('000560.SZ',bars,{})['A1+']
+        self.assertEqual(result['start'],'2026-09-21')
+        self.assertAlmostEqual(result['deviation_pct'],19.9984593941,places=9)
+
+    def test_official_rounding_recovers_s2_then_replay_resets(self):
+        # SZSE jy260902.txt: 000017 +100.00% from 08-20.
+        days = ['08-20','08-21','08-24','08-25','08-26','08-27','08-28','08-31','09-01','09-02']
+        prices = [5.87,6.46,7.11,7.82,8.60,9.46,10.41,11.45,11.21,11.75,11.75]
+        index = [2623.5413,2644.3702,2657.3048,2612.9814,2621.5914,2634.6515,
+                 2680.0483,2668.4934,2684.6166,2666.6054,2628.0138]
+        bars = [('2026-'+d,prices[i],prices[i+1],index[i],index[i+1]) for i,d in enumerate(days)]
+        result = observed_close('000017.SZ',bars,{})['S2+']
+        self.assertEqual(result['start'],'2026-08-20')
+        self.assertAlmostEqual(result['deviation_pct'],99.9998820664,places=9)
+        next_day = '2026-09-03'
+        stock = dict(code='000017.SZ',daily=[dict(date=d,pre_close=p,close=c) for d,p,c,_,_ in bars])
+        indexes = [dict(date=d,pre_close=ip,close=ic) for d,_,_,ip,ic in bars]
+        rank = build_calendar_rank([d for d,*_ in bars]+[next_day])
+        self.assertEqual(replay_stock_state(stock,next_day,rank,indexes).sev_reset_day,next_day)
+
+    def test_official_crossing_s2_then_s3_keeps_thirty_day_floor(self):
+        # SSE 600664: 07-23 S2+ 100.04%; 08-20 S3+ 200.04%, both start 07-10.
+        start = date(2026,7,10)
+        candidates = [start+timedelta(days=i) for i in range(42)]
+        days = [d.isoformat() for d in candidates if d.weekday()<5]
+        prices = [3.06,3.37,3.71,4.08,4.49,4.94,5.33,5.31,5.84,5.98,6.00,5.40,5.64,5.74,
+                  5.36,5.56,5.89,5.99,6.45,6.77,6.22,6.84,7.52,8.27,8.81,8.86,8.91,9.01,9.12,9.06,9.08]
+        index = [4232.9671,4190.5384,4104.0842,4160.0266,4147.8451,4070.9427,3946.8815,3980.492,
+                 4052.0197,4054.9356,4065.0716,3999.4211,4045.5909,3998.3871,4014.1537,3989.0737,
+                 4017.9961,3994.3304,4007.6042,4066.5687,4089.586,4131.376,4159.1358,4124.8587,
+                 4138.087,4117.3977,4117.6447,4175.9388,4183.9544,4083.2772,4093.0499]
+        bars = [(d,prices[i],prices[i+1],{4:4147.84509,28:4183.95439}.get(i,index[i]),index[i+1])
+                 for i,d in enumerate(days)]
+        state = AnomalyState('600664.SH')
+        apply_daily_resets(state,'2026-07-23','2026-07-24',{'S2+':'2026-07-10'})
+        result = observed_close('600664.SH',bars,state)['S3+']
+        self.assertEqual(result['start'],'2026-07-10')
+        self.assertAlmostEqual(result['deviation_pct'],200.0374428100,places=8)
+
+    def test_official_s1_after_s2_resets_s3(self):
+        # SSE 603221: prior S2 on 07-30 did not clear the next A1/S1.
+        # Under an S1-keeps-S3 counterfactual 08-18 would reach 209.04%; no announcement.
+        state = AnomalyState('603221.SH')
+        for day, next_day, start in [('2026-07-23','2026-07-24','2026-07-22'),
+                                     ('2026-07-27','2026-07-28','2026-07-24'),
+                                     ('2026-07-29','2026-07-30','2026-07-28')]:
+            apply_daily_resets(state,day,next_day,{'A1+':start})
+        apply_daily_resets(state,'2026-07-30','2026-07-31',{'S2+':'2026-07-21'})
+        self.assertEqual(len(state.a1_plus_days),3)
+        self.assertEqual(state.s3_reset_day,'')
+        apply_daily_resets(state,'2026-07-31','2026-08-03',{'A1+':'2026-07-30','S1+':'2026-07-22'})
+        self.assertEqual(state.sev_reset_day,'2026-07-31')
+        self.assertEqual(state.s3_reset_day,'2026-08-03')
+        self.assertEqual(state.a1_plus_days,[])
+
+    def test_official_a2_short_window_false_candidate(self):
+        # SSE 603137 (07-08): 25.53645% at 79.60685x on one day, but no A2.
+        bars = [
+            ('2026-07-01',12.94,14.23,4293.77409,4312.6559),('2026-07-02',14.23,15.65,4312.6559,4224.9548),
+            ('2026-07-03',15.65,17.22,4224.9548,4240.3326),('2026-07-06',17.22,18.94,4240.3326,4237.8432),
+            ('2026-07-07',18.94,20.83,4237.8432,4184.3218),('2026-07-08',20.83,22.91,4184.3218,4163.9745)]
+        vols = dict(zip([d for d,*_ in bars],[512000,363200,605480,724460,728947,46714685]))
+        self.assertAlmostEqual(100*vols['2026-07-08']/182933334,25.5364530775,places=9)
+        self.assertAlmostEqual(vols['2026-07-08']*5/sum(list(vols.values())[:-1]),79.6068504444,places=9)
+        self.assertNotIn('A2',observed_close('603137.SH',bars,{'ord_reset_day':'2026-07-07'},vols,182933334))
 
     def test_first_five_market_days_but_not_sixth_or_60_days(self):
         rank = build_calendar_rank(self.dates)

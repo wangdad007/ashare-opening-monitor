@@ -323,7 +323,8 @@ def sync_notices_to_store(store, days, cache_dir=None, offline=False, trading_da
         states = _states([row for row in existing if row['day'] not in days] + imported, rank)
         store.db.executemany('DELETE FROM official_notices WHERE day=?', ((d,) for d in days))
         store._write_official_notices(imported)
-        # Rebuild states derived from notices being replaced, preserving externally seeded states.
+        # Rebuild all notice-derived states with the current reset matrix (including
+        # s3_reset_day); rows for codes with no old or new notices are untouched.
         store.db.executemany('DELETE FROM anomaly_states WHERE code=?', {(r['code'],) for r in existing})
         store._write_anomaly_states(states.values())
         store.db.executemany('INSERT OR REPLACE INTO official_notice_days VALUES (?,?)',

@@ -35,7 +35,7 @@ def demo_snapshot(day=DEMO_DAY):
         ('普通正向', [1.10], 11.),
         ('普通负向', [.90, .90], 9.5),
         ('换手异动', [], 10.),
-        ('严重清零不影响普通', [1.10], 11.),
+        ('S2 清零不影响 A1 / S3', [1.10], 11.),
         ('停牌间隔不拼接', [1.10, None, None], 11.),
         ('正常主板', [], 10.),
         ('创业板排除', [], 10.), ('科创板排除', [], 10.), ('北交所排除', [], 10.),
@@ -74,14 +74,14 @@ def demo_snapshot(day=DEMO_DAY):
                      daily=rows, minutes=minutes, quote=dict(price=price, pre_close=10., upper_limit=11., lower_limit=9.,
                          high=price, volume=volume, amount=volume*price, timestamp=stamp_text, available_at=stamp_text))
         if i == 7:
-            stock['anomaly_state'] = dict(code=code, sev_reset_day=day)
+            stock['anomaly_state'] = dict(code=code, sev_reset_day=day, s3_reset_day='')
         stocks.append(stock)
     # S1 warning fixture uses an authoritative 3/4 anchor and today's valid A1 start.
     prior = [(days[-8], days[-9]), (days[-6], days[-7]), (days[-3], days[-4])]
     for i in (1, 2):
         stocks[i]['anomaly_state'] = dict(code=stocks[i]['code'], a1_plus_days=prior,
             ord_reset_day=days[-2] if i == 1 else days[-1],
-            sev_reset_day=day if i == 2 else '')
+            sev_reset_day=day if i == 2 else '', s3_reset_day=day if i == 2 else '')
     indexes = {code: dict(pre_close=1000., price=1000., timestamp=stamp_text, available_at=stamp_text,
         daily=[dict(date=d, close=1000., pre_close=1000.) for d in days]) for code in ('000002.SH','399107.SZ')}
     return dict(schema_version=1, day=day, mode='demo', asof=stamp_text, indexes=indexes, trading_dates=sessions,
