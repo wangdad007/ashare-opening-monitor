@@ -1,30 +1,23 @@
-# A股开盘异动监控与补涨研究系统
+# 沪深主板 10cm 异常波动监控
 
-按同目录《异动检测通知系统.pdf》实现的本地 Python 项目。**不自动交易，不保证涨停，评分不是概率。**
+按 2026-07-06 规则监测沪深非 ST 主板 10cm 股票。**不开仓、不下单；盘中触达不等于交易所正式认定。** 旧版「潜在涨停 / 板块补涨」评分已移除；历史留档仍可读取。
 
-> 当前状态：匿名组合源已接入，当前Mac后台服务已安装，正式邮件保持关闭。沪深北官方现行池5581只已核验；新浪162/172个分类通过完整成分校验，目录仍为部分覆盖。开盘窗口、全量今日分钟和真实长期效果未通过验收，不把盘后或合成数据冒充开盘选股。
-
-> 2026-11-30 需求更新：允许使用正常返回数据的匿名接口，不再将正式授权 API 作为所有数据源的接入前提。Tushare 仍按该产品要求使用 Token；匿名组合源已接入并完成有限盘后实测。详见 [需求调整](docs/REQUIREMENT_UPDATES.md) 和 [最新剩余问题修复](docs/REMAINING_REPAIR_REPORT.md)。
-
-## 2026-11-30 接入修复
-
-已新增 **`kaipanla` 匿名组合数据源**，不再只有验证脚本。真实配置使用 `config.live.json`，演示默认配置仍为 `config.json`。
+## 快速验证与接入
 
 ```sh
-python3 -m ashare_monitor --config config.live.json probe
-python3 -m ashare_monitor --config config.live.json prepare --date YYYY-MM-DD
-python3 -m ashare_monitor --config config.live.json warm-history --date YYYY-MM-DD
-python3 -m ashare_monitor --config config.live.json prepare-topics --date YYYY-MM-DD
-python3 -m ashare_monitor --config config.live.json scan --count 10
+.venv/bin/python -m ashare_monitor demo
+.venv/bin/python -m ashare_monitor premarket-brief --provider demo
+.venv/bin/python -m ashare_monitor benchmark-latency
+.venv/bin/python -m ashare_monitor --provider rqsdk probe
+.venv/bin/python -m ashare_monitor sync-notices --date 2026-10-09 --offline \
+  --cache-dir reports/formula-verification-202610/cache
 ```
 
-全市场发现目标每1秒，带时戳报价和分钟使用独立后台队列，默认每5秒评分。**不承诺所有股票的全部指标每秒更新**。分钟、日线和字段缺失独立处理；输入不完整时报告标记 partial，不能宣称全市场无候选。
+上述演示不发送邮件。`sync-notices` 只读导入验算缓存，将公告和重算状态写入运行库；正式使用时应先同步监控日前至少 30 个交易日的公告，之后每日同步。未同步期间由可核验历史行情估算状态。`benchmark-latency` 只衡量纯 Python 计算，不含行情网络、序列化、SQLite、邮件与网页。
 
-- [当前真实接入方式与限制](docs/LIVE_INTEGRATION.md)
-- [最新剩余问题修复与限制](docs/REMAINING_REPAIR_REPORT.md)
-- [第一轮修复及实测结果（历史状态）](docs/REPAIR_REPORT.md)
-
-原架构页是修复前快照；以下旧资料中“未接入开盘啦”“轮询20秒”等历史描述，以本节及新修复报告为准。首次正式邮件仍须本人确认。本次用户已选择当前Mac部署，后台服务已安装；运行副本与维护方式见修复报告。
+- **RQSDK**：先查看 `config.rqsdk.example.json`。取得授权后，在同一运行环境执行 `.venv/bin/python -m pip install -r requirements-rqsdk.txt`，使用 `RQDATAC_USERNAME` / `RQDATAC_PASSWORD`、`RQDATAC_URI` 或 `RQDATAC_LICENSE`，再以 `--config config.rqsdk.example.json --env-file .env probe` 检查能力。没有 SDK 或凭据不影响演示、公告同步及只读工作台；实盘时效和具体模块权限必须另验。
+- **Gateway / Tushare**：提供真实时戳的 `000002.SH` 与 `399107.SZ` 报价和日线、股票不复权收盘及官方参考前收、交易状态、无限售流通股数。分钟和分类只在候选确定后作为补充。Tushare 分钟标签仍须显式确认。
+- **开盘啦公开组合源**：以腾讯带时戳报价和基准指数、东方财富不复权日线及交易所名录组成沪深主板监测。匿名源不保证完整历史、无限售股本或盘口时效；不得用遗漏数据宣称全市场未触发。历史接入记录见 [接入文档](docs/LIVE_INTEGRATION.md)，其中的旧版评分、覆盖和验收结论不适用于本引擎。
 
 ## 立即运行
 
@@ -35,7 +28,7 @@ cd "/你的项目路径"
 python3 -m ashare_monitor demo
 ```
 
-macOS 也可双击 **启动演示.command**。命令会显示两封 HTML 邮件预览的本机路径，直接在浏览器打开；所有股票名称带“样本”、代码后缀 .MOCK，全部为虚构证券，不是真实股票名单。
+macOS 也可双击 **启动演示.command**。命令会显示两封 HTML 邮件预览的本机路径，直接在浏览器打开；所有股票代码后缀 .MOCK，全部为虚构证券，不是真实股票名单。
 
 ```sh
 python3 -m unittest discover -s tests -v   # 自动化测试
@@ -83,15 +76,10 @@ PDF 工具、检查器解析模块、zsh、代理与浏览器自动化的处理�
 
 ## 已实现
 
-- **引擎 A**：早盘价格 / 斜率 / 持续拉升 / 回落、同窗累计与单分钟量比、MA5/MA10 与标准化量趋势、概念共振、资金、流通市值 / 筹码、带来源的催化，六项独立 100 分评分。
-- **引擎 B**：由强势或已涨停龙头触发，验证共同概念或真实业务关系、板块共振及自身量价条件；剔除涨停 / 近板 / 过热 / 无量股票，五项独立 100 分评分。
-- 沪深北市场分类；排除 ST、停牌、退市、新股与特殊规则。用当日权威涨停价，而非对所有股票套 10%。
-- 严格区分 `[09:30,09:33)` 与 `[09:33,09:34)`；用上一**交易日**同比，未完成分钟不参与；日线不含当日未来信息。
-- 匿名开盘啦组合源、Tushare Pro 适配器、用户数据网关和隔离演示。数据来源与可用性分别校验，匿名来源不要求付费Token。
-- 两封独立 HTML / 纯文本邮件；无候选与数据异常分别说明；先预览、用户确认后才能正式发送；每天逐引擎防重复。
-- 北京时间交易日调度、提前预热、09:35 点时冻结、09:36—09:37 发送窗口；日志轮转、异常停止、SQLite WAL 缓存与留档。
-- 候选原始指标与原始快照保存；后续路径评估按引擎、分数段和市场环境分组，记录涨停触及、最高涨幅、回撤范围与时间范围。
-- macOS launchd 配置生成器、Linux systemd 模板和 Dockerfile。生成器只生成，不自动安装服务。
+- **邮件 A**：S1 同向累计（含 3/4 预警）、S2 十日、S3 三十日；**邮件 B**：A1 三日复合偏离及 A2 换手。两个级别独立，双重触发同时列入两封邮件，不按数量截断。
+- 严格主板范围、五个上市交易日排除、按市场交易日历限制窗口、最短达标子窗、参考前收计算，以及 A1/A2、S1 和 S2/S3 各自独立的清零状态。A2 的成交股数以无限售流通股数为分母；无有效分母时不推测。
+- 09:20–09:29 预计算与指数情景简报，09:30–09:35 全量评估，09:33 记录检查点；09:35 冻结后仅对候选补充特征，09:36–09:37 预览/发送；17:30–18:30 同步三个官方公告源并校准下一日状态。
+- 保留邮件批准指纹、防重复投递、预览 HTML 转义、模拟永不发送，以及隔离的只读本地工作台。前向评估按规则与提醒状态分组，旧报告保留历史分段。
 
 ## 配置与真实运行
 
@@ -103,9 +91,15 @@ chmod 600 .env
 # 用编辑器填写自己的 API 与 SMTP 凭据，不要提交或发到聊天中。
 ```
 
-支持 `provider=demo/tushare/gateway/kaipanla`。要运行 Tushare，须先取得实时日线、实时分钟、历史分钟及基础数据权限，确认分钟标签 / 集合竞价语义，配置真实板块与业务资料。网关接入见数据契约。
+支持 `provider=demo/tushare/gateway/kaipanla/rqsdk`。要运行 Tushare，须先取得实时日线、实时分钟、历史分钟及基础数据权限，确认分钟标签 / 集合竞价语义，配置真实板块与业务资料。网关接入见数据契约。
 
 **不要直接从演示切到无人值守发信。** 按部署指南依次完成 probe → prepare → 真实交易时段 run → 两封邮件 preview → 用户确认 → 安装后台服务。首次数据预热可能超过一小时，应提前进行。
+
+## 云服务器（Docker Compose）
+
+填写 `.env` 的 `RQDATAC_LICENSE`，执行 `chmod 600 .env`，保持示例配置 `email.enabled: false`。创建 `data`、`reports` 后执行 `sudo chown 10001:10001 data reports`，再运行 `docker compose build monitor`。PyPI 连接慢时可加 `--build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`。
+
+用 `docker compose run --rm monitor python -m ashare_monitor --config /app/config.live.json <命令>` 依次验证 `probe`、`prepare --date YYYY-MM-DD`、`premarket-brief --date YYYY-MM-DD`，然后执行 `docker compose up -d monitor`。可选的 `docker compose --profile web up -d web` 仅发布服务器回环端口。在本机运行 `ssh -L 8765:127.0.0.1:8765 user@server` 后访问 `http://127.0.0.1:8765`，不要将无认证的工作台暴露到公网。完整命令见[部署指南](docs/DEPLOYMENT.md)。
 
 ## 项目文件
 
@@ -128,6 +122,8 @@ reports/                本机生成的预览、测试和接口检查报告
 data/                   SQLite 数据库、缓存及日志
 deploy/                 launchd / systemd 自动运行配置
 Dockerfile              容器构建文件
+docker-compose.yml      RQSDK 调度与可选只读工作台
+requirements-rqsdk.txt  可选米筐 SDK 版本
 ```
 
 ## 交付文档

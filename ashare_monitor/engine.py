@@ -1,20 +1,8 @@
-"""Point-in-time features and two independent, explainable 100-point models.
-
-Scores are heuristic research ranks, NOT calibrated probabilities.
-All fractions are [0,1]; prices in CNY, volume in shares, amount/cap in CNY.
-"""
-import math
-import re
-from datetime import date, timedelta
-from .common import DataError, at, clamp, iso, number, stamp, trade_day, listing_age
-
-A_WEIGHTS = {"价格异动": 20, "成交量异动": 25, "板块共振": 20, "资金流入": 15, "市值筹码": 10, "消息催化": 10}
-B_WEIGHTS = {"概念产业链关联": 30, "板块强度": 25, "价格跟随": 20, "量能资金": 15, "空间流动性": 10}
-MARKETS = {"MAIN": "主板", "CHINEXT": "创业板", "STAR": "科创板", "BSE": "北交所"}
-# Ownership/index/listing-state buckets are not evidence of shared business.
-GENERIC_CONCEPTS = {'QFII重仓','基金重仓','保险重仓','券商重仓','社保重仓','信托重仓',
-    '本月解禁','超大盘','含B股','含H股','含GDR','ST板块','准ST股','未股改',
-    '三板精选','科创50','央企50','业绩预升','业绩预降','股权激励'}
+"""Point-in-time validation and candidate-only context for statutory alerts."""
+from datetime import timedelta
+from .common import DataError, at, iso, number, stamp, trade_day
+from .anomaly import (BENCHMARK_BY_EXCHANGE, RULES_VERSION, build_premarket_brief,
+                      evaluate_intraday_batch, precompute_market_anchors)
 
 
 def slope(values):
@@ -34,24 +22,6 @@ def known(item, cutoff, field="available_at"):
     return bool(item and item.get(field) and stamp(item[field]) <= cutoff)
 
 
-def mixed(parts):
-    """Do not fabricate or silently redistribute missing subcomponent weights."""
-    points = sum(weight * clamp(value) for weight, value in parts if value is not None)
-    coverage = sum(weight for weight, value in parts if value is not None)
-    return points, coverage
-
-
-def rated(weights, components):
-    breakdown, confidence, total = {}, 0.0, 0.0
-    for name, maximum in weights.items():
-        value, coverage = components.get(name, (0, 0))
-        earned = maximum * value
-        total += earned
-        confidence += maximum * coverage
-        breakdown[name] = {"points": round(earned, 2), "maximum": maximum, "coverage": round(coverage, 3)}
-    return {"score": round(total, 2), "confidence": round(confidence / 100, 3), "breakdown": breakdown}
-
-
 def validate_snapshot(snapshot, cutoff, cfg):
     if not isinstance(snapshot, dict) or snapshot.get("schema_version") != 1:
         raise DataError("不支持的行情快照版本；必须为 schema_version=1")
@@ -65,7 +35,7 @@ def validate_snapshot(snapshot, cutoff, cfg):
     day = cutoff.date().isoformat()
     if not at(day, "09:30:00") <= cutoff <= at(day, "09:35:00"):
         raise DataError("选股决策时间必须位于北京时间 09:30—09:35，不能用盘后行情冒充开盘信号")
-    if asof.date().isoformat() != day:
+    if asof.date().isoformat() != day or asof < at(day, "09:30:00"):
         raise DataError("行情日期与决策日不一致")
     calendar = trade_day(snapshot.get("calendar", []), day)
     if not calendar["is_open"]:
@@ -76,6 +46,10 @@ def validate_snapshot(snapshot, cutoff, cfg):
     codes = [item.get("code") for item in stocks if isinstance(item, dict)]
     if len(codes) != len(stocks) or None in codes or len(set(codes)) != len(codes):
         raise DataError("股票池含重复代码或无效记录")
+    for code in BENCHMARK_BY_EXCHANGE.values():
+        q = snapshot.get('indexes', {}).get(code, {})
+        if not _quote_ok(q, asof, cfg) or not number(q.get('pre_close')) or q['pre_close'] <= 0:
+            raise DataError('缺少有效且及时的法定基准指数：' + code)
     expected = snapshot.get("market_coverage", {}).get("expected")
     if not number(expected) or expected <= 0 or expected < len(stocks):
         raise DataError("缺少可信的全市场预期覆盖数量")
@@ -83,47 +57,6 @@ def validate_snapshot(snapshot, cutoff, cfg):
     if coverage < cfg["min_market_coverage"]:
         raise DataError("全市场覆盖不足：%.1f%%，最低要求 %.1f%%" % (100*coverage, 100*cfg["min_market_coverage"]))
     return day, calendar["previous"], coverage
-
-
-def eligible(stock, cutoff, cfg, demo=False):
-    if not isinstance(stock.get("name"), str) or not stock["name"]:
-        return "名称缺失"
-    if stock.get("market") not in MARKETS:
-        return "交易市场分类无效"
-    if not demo and not re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", stock["code"]):
-        return "证券代码不合法"
-    if any(type(stock.get(flag)) is not bool for flag in ("st", "suspended", "delisted", "special_rules")):
-        return "证券交易状态不完整"
-    if stock["st"] or "ST" in stock["name"].upper():
-        return "ST/*ST"
-    if stock["suspended"] or stock["delisted"] or stock["special_rules"] or "退" in stock["name"]:
-        return "停牌、退市或特殊交易规则"
-    if stock.get("listing_date") is None and stock.get("first_verified_history_date"):
-        bound=stock["first_verified_history_date"]
-        if not any(d.get("date")==bound and known(d,cutoff) and number(d.get("volume")) and d["volume"]>0 for d in stock.get("daily",[])):
-            return "上市日期缺失"
-    age=listing_age(stock,cutoff.date().isoformat())
-    if age is None:
-        return "上市日期缺失"
-    if age < cfg["min_listing_days"]:
-        return "上市时间过短"
-    if not known(stock, cutoff, "metadata_available_at"):
-        return "证券元数据在决策时点尚不可得"
-    q = stock.get("quote", {})
-    if not known(q, cutoff):
-        return "行情未在决策时点可得"
-    if any(not number(q.get(x)) or q[x] <= 0 for x in ("price", "pre_close", "upper_limit", "amount", "volume", "high")):
-        return "缺少有效行情或官方涨停价"
-    if q["upper_limit"] <= q["pre_close"]:
-        return "涨停价或交易规则异常"
-    if q.get("timestamp_kind") == "retrieval":
-        return "行情过期或时间异常"
-    t = stamp(q.get("timestamp"))
-    if t.date() != cutoff.date() or t > cutoff or (cutoff - t).total_seconds() > cfg["max_quote_age_seconds"]:
-        return "行情过期或时间异常"
-    if q["amount"] < cfg["min_amount"]:
-        return "成交额/流动性不足"
-    return None
 
 
 def complete_bars(stock, day, cutoff):
@@ -235,293 +168,182 @@ def features(stock, day, previous, cutoff):
             "volume_price_resonance_ratio": sum(b["volume"]>a["volume"] and b["close"]>a["close"] for a,b in zip(ordered,ordered[1:]))/(len(ordered)-1) if len(ordered)>=3 else None,
             "five_days_increasing": all(b > a for a, b in zip(volumes[-5:], volumes[-4:])) if len(volumes) >= 5 else None,
             "price_slope_pct_per_min": local_slope, "sustained_ratio": sustain,
-            "pullback_pct": (q["high"]/q["price"]-1)*100,
-            "breakout": q["price"] > max(x.get("high", float("inf")) for x in daily[-5:]) if len(daily) >= 5 else None,
+            "pullback_pct": ((q.get("high") or q["price"])/q["price"]-1)*100,
+            "breakout": q["price"] > max(x.get("high") or float("inf") for x in daily[-5:]) if len(daily) >= 5 else None,
             "recent_daily_amount": sum(x["amount"] for x in daily[-5:])/5 if len(daily) >= 5 and all(number(x.get("amount")) for x in daily[-5:]) else None,
             "flow": flow, "fundamentals": fundamentals, "catalysts": catalyst, "missing": missing,
             "minute_path": [{"end": b["end"], "close": b["close"]} for b in ordered]}
 
 
-def concept_tags(stock, cutoff, cfg):
-    if stock.get("classification") and not known(stock["classification"], cutoff):
-        return set()
-    return {str(x) for key in ("eastmoney_concepts", "ths_concepts", "kaipanla_concepts", "sina_concepts") for x in stock.get(key, [])
-            if x and x not in cfg["ignored_concepts"] and x not in GENERIC_CONCEPTS}
+def _quote_ok(q, asof, cfg):
+    if not number(q.get('price')) or q['price'] <= 0 or q.get('timestamp_kind') == 'retrieval':
+        return False
+    try:
+        actual = stamp(q.get('timestamp'))
+        return (actual.date() == asof.date() and actual >= at(asof.date(), '09:30:00') and
+                0 <= (asof - actual).total_seconds() <= cfg['max_quote_age_seconds'] and
+                known(q, asof))
+    except DataError:
+        return False
 
 
-def build_sectors(stocks, values, cutoff, cfg, universe=None):
-    expected = {}
-    for stock in (universe if universe is not None else stocks):
-        if (any(stock.get(k) for k in ('st','suspended','delisted','special_rules')) or
-                (listing_age(stock,cutoff.date().isoformat()) is not None and
-                 listing_age(stock,cutoff.date().isoformat())<cfg['min_listing_days'])):
-            continue
-        if stock.get('classification',{}).get('membership_scope')=='ranked_returned_sample':
-            continue
-        for tag in concept_tags(stock,cutoff,cfg):
-            expected[tag]=expected.get(tag,0)+1
-    for stock in (universe if universe is not None else stocks):
-        if known(stock.get('classification'),cutoff):
-            for tag,count in stock['classification'].get('sector_member_counts',{}).items():
-                if number(count) and count>0: expected[tag]=max(expected.get(tag,0),count)
-    members = {}
-    for stock in stocks:
-        # A winners/ranked list is a biased sample. Its labels may establish
-        # association, but cannot stand in for a full board breadth denominator.
-        if stock.get("classification",{}).get("membership_scope")=="ranked_returned_sample":
-            continue
-        for tag in concept_tags(stock, cutoff, cfg):
-            members.setdefault(tag, []).append(stock["code"])
-    result = {}
-    for tag, codes in members.items():
-        quote_coverage=len(codes)/max(1,expected.get(tag,len(codes)))
-        if len(codes) < cfg["min_sector_members"] or quote_coverage<cfg.get('min_sector_quote_coverage',.9):
-            continue
-        fs = [values[code] for code in codes]
-        breadth = sum(f["gain_pct"] > 0 for f in fs) / len(fs)
-        gain = sum(f["gain_pct"] for f in fs) / len(fs)
-        available_ratios = [f["amount_ratio_0933"] for f in fs if f["amount_ratio_0933"] is not None]
-        amount_ratio = sum(available_ratios)/len(available_ratios) if available_ratios else None
-        strength = mixed([(.4, clamp(gain / 5)), (.35, breadth), (.15, clamp((amount_ratio-1)/2) if amount_ratio is not None else None),
-                          (.1, clamp(sum(f["at_limit"] for f in fs) / max(1, len(fs)*.15)))])
-        result[tag] = {"name": tag, "members": len(codes), "up": sum(f["gain_pct"] > 0 for f in fs),
-                       "down": sum(f["gain_pct"] < 0 for f in fs), "flat": sum(f["gain_pct"] == 0 for f in fs),
-                       "breadth": breadth, "mean_gain_pct": gain, "limit_count": sum(f["at_limit"] for f in fs),
-                       "mean_same_window_amount_ratio": amount_ratio, "strength": strength[0], "coverage": strength[1],
-                       'expected_members':expected.get(tag,len(codes)),'quote_coverage':quote_coverage,
-                       "note": "已通过质量检查样本的等权概念聚合；分母含未取得合格报价的成员；非供应商板块指数"}
-    return result
+def prepare_anchors(snapshot, day, cutoff, store=None):
+    def visible(rows):
+        return [r for r in rows if r['date'] < day and (not r.get('available_at') or known(r, cutoff))]
+
+    stocks = [dict(s, daily=visible(s.get('daily', [])),
+                   _metadata_future=bool(s.get('metadata_available_at') and not known(s,cutoff,'metadata_available_at')))
+              for s in snapshot['stocks']]
+    indexes = {c: dict(q, daily=visible(q.get('daily', snapshot.get('index_daily', {}).get(c, []))))
+               for c, q in snapshot['indexes'].items()}
+    states, notices, verified_days = None, (), ()
+    if store and snapshot.get('mode') != 'demo':
+        # Never apply the present-day persisted reset to an older replay, and
+        # never freeze stale notice state across unsynced gap days before `day`.
+        latest = store.official_notice_status()['latest_date']
+        verified_days = store.get_official_notice_days(before=day)
+        previous_day = None
+        for row in snapshot.get('calendar', ()):
+            if row.get('date') == day and row.get('previous'):
+                previous_day = row['previous']
+                break
+        if previous_day is None and snapshot.get('trading_dates'):
+            prior_dates = [d for d in snapshot['trading_dates'] if d < day]
+            previous_day = max(prior_dates) if prior_dates else None
+        if latest is None or (latest < day and previous_day is not None and previous_day in verified_days):
+            states = store.get_anomaly_states()
+        else:
+            notices = [n for n in store.get_official_notices() if n['day'] < day]
+    return precompute_market_anchors(dict(snapshot, stocks=stocks, indexes=indexes), day, states=states, official_notices=notices, verified_days=verified_days)
 
 
-def best_sector(stock, sectors, cutoff, cfg):
-    choices = [sectors[tag] for tag in concept_tags(stock, cutoff, cfg) if tag in sectors]
-    return max(choices, key=lambda s: s["strength"]) if choices else None
+def attach_candidate_context(report, stocks, cutoff, enrichment=None):
+    """Auxiliary data cannot add, remove, rerank, or change a statutory event."""
+    enrichment = enrichment or {}
+    for group in report['engines'].values():
+        for item in group:
+            stock = dict(stocks.get(item['code'], {}))
+            aux = enrichment.get(item['code'], {})
+            for field in ('minutes', 'industry', 'concepts', 'chains', 'catalysts', 'classification'):
+                if field in aux:
+                    stock[field] = aux[field]
+            q = item['quote']
+            try:
+                f = features(dict(stock, code=item['code'], quote=q), report['day'], report['previous_trade_day'], cutoff)
+            except (DataError, ValueError, TypeError, KeyError):
+                f = dict(item.get('features', {}), missing=['辅助资料格式无效'])
+            f.update(gain_pct=(q['price'] / q['pre_close'] - 1) * 100,
+                     limit_space_pct=(q['upper_limit'] / q['price'] - 1) * 100,
+                     at_limit=q['price'] >= q['upper_limit'] - .005, turnover_pct=item.get('turnover_pct'))
+            item['features'] = f
+            classification = stock.get('classification')
+            if classification and not known(classification, cutoff):
+                item.update(industry=None, concepts=[], chains=[], eastmoney_concepts=[], ths_concepts=[],
+                            kaipanla_concepts=[], sina_concepts=[])
+                continue
+            item['industry'] = stock.get('industry')
+            item['chains'] = stock.get('chains', [])
+            items = {k: stock.get(k, []) for k in ('eastmoney_concepts', 'ths_concepts', 'kaipanla_concepts', 'sina_concepts')}
+            item.update(items, concepts=sorted({str(x) for xs in [stock.get('concepts', []), *items.values()] for x in xs}))
+    return report
 
 
-def volume_component(f):
-    return mixed([(.35, clamp((f["volume_ratio_0933"]-1)/3) if f["volume_ratio_0933"] is not None else None),
-                  (.2, clamp((f["minute_0933_ratio"]-1)/3) if f["minute_0933_ratio"] is not None else None),
-                  (.15, clamp((f["amount_ratio_0933"]-1)/3) if f["amount_ratio_0933"] is not None else None),
-                  (.15, clamp((f["ma5_ma10"]-1)/.5) if f["ma5_ma10"] is not None else None),
-                  (.15, clamp(f["daily_volume_slope_normalized"]/.15) if f["daily_volume_slope_normalized"] is not None else None)])
+def enrich_report(provider, report, cutoff, stocks=None):
+    codes = sorted({r['code'] for group in report['engines'].values() for r in group})
+    if not codes:
+        return report
+    try:
+        aux = provider.enrich_candidates(report['day'], codes, cutoff)
+        return attach_candidate_context(report, stocks or {}, cutoff, aux)
+    except (DataError, AttributeError) as exc:
+        report['warnings'].append('候选辅助数据未补齐：' + (str(exc) if isinstance(exc, DataError) else '数据源不支持'))
+        return report
 
 
-def flow_component(f, stock):
-    flow = f["flow"]
-    return (clamp(flow["net_inflow"]/stock["quote"]["amount"]/.15), 1) if flow else (0, 0)
-
-
-def score_a(stock, f, sector):
-    fund = f["fundamentals"]
-    cap = fund.get("circulating_mv")
-    concentration = fund.get("top10_float_ratio")
-    holders = fund.get("shareholder_change_pct")
-    chip = mixed([(.6, clamp((20000000000-cap)/18000000000) if number(cap) and cap > 0 else None),
-                  (.25, concentration if number(concentration) and 0 <= concentration <= 1 else None),
-                  (.15, clamp(-holders/20) if number(holders) else None)])
-    price = mixed([(.3, clamp(f["gain_pct"]/7)), (.3, clamp(f["price_slope_pct_per_min"]/1.5) if f["price_slope_pct_per_min"] is not None else None),
-                   (.2, f["sustained_ratio"]), (.1, 1-clamp(f["pullback_pct"]/3)),
-                   (.1, float(f["breakout"]) if f["breakout"] is not None else None)])
-    catalyst = (max(c["strength"] for c in f["catalysts"]), 1) if f["catalysts"] else (0, 0)
-    return rated(A_WEIGHTS, {"价格异动": price, "成交量异动": volume_component(f),
-                 "板块共振": (sector["strength"], sector["coverage"]) if sector else (0, 0),
-                 "资金流入": flow_component(f, stock), "市值筹码": chip, "消息催化": catalyst})
-
-
-def relation(leader, follower, relationships, cutoff, cfg):
-    shared = concept_tags(leader, cutoff, cfg) & concept_tags(follower, cutoff, cfg)
-    strength = min(.9, .65 + .12 * (len(shared)-1)) if shared else 0
-    reasons = ["共同概念：" + "、".join(sorted(shared))] if shared else []
-    evidence = []
-    for item in relationships:
-        if {item.get("a"), item.get("b")} != {leader["code"], follower["code"]}:
-            continue
-        if item.get("kind") not in ("supply_chain", "business") or not item.get("source") or not known(item, cutoff, "published_at"):
-            continue
-        if number(item.get("weight")) and 0 < item["weight"] <= 1:
-            strength = max(strength, item["weight"])
-            evidence.append(item)
-            reasons.append(item.get("description", "有来源的业务关联"))
-    # Same industry / unverified chain tags on their own NEVER establish a follow-up relation.
-    return strength, reasons, evidence
-
-
-def score_b(stock, f, sector, relation_strength, leader_f):
-    momentum = clamp((f["price_slope_pct_per_min"] or 0) / .7)
-    common = min(len(f["minute_path"]), len(leader_f["minute_path"]))
-    follow = f["sustained_ratio"] if common >= 3 else None
-    price = mixed([(.4, momentum), (.35, follow), (.25, clamp(f["gain_pct"]/4))])
-    vol = volume_component(f)
-    funds = flow_component(f, stock)
-    volume_funds = (.7*vol[0]+.3*funds[0], .7*vol[1]+.3*funds[1])
-    space = mixed([(.6, clamp(f["limit_space_pct"]/8)), (.4, clamp(stock["quote"]["amount"]/30000000))])
-    return rated(B_WEIGHTS, {"概念产业链关联": (relation_strength, 1),
-                 "板块强度": (sector["strength"], sector["coverage"]) if sector else (0, 0),
-                 "价格跟随": price, "量能资金": volume_funds, "空间流动性": space})
-
-
-def candidate(stock, f, rating, sector, engine):
-    risks = ["评分未经真实历史统计校准，不是涨停概率；早盘追涨、流动性及冲高回落风险"]
-    volume_notes={b.get("volume_precision_note") for b in stock.get("minutes",[]) if b.get("volume_precision_note")}
-    if volume_notes:
-        risks.append("；".join(sorted(volume_notes)))
-    if f["missing"]:
-        risks.append("缺失数据：" + "、".join(f["missing"]))
-    if f["flow"] and f["flow"]["kind"] == "vendor_estimate":
-        risks.append("资金净流入为供应商估算，不是交易所直接公布的真实资金流")
-    if stock.get("listing_verification")=="vendor_listing_pending_exchange":
-        risks.append("该证券上市状态来自供应商，尚未完成交易所官方逐股核验")
-    if stock["market"] in ("CHINEXT", "STAR", "BSE"):
-        risks.append(MARKETS[stock["market"]] + "涨跌幅及交易制度风险")
-    reasons = ["同窗累计量比 %.2f 倍" % f["volume_ratio_0933"], "开盘涨幅 %.2f%%" % f["gain_pct"]]
-    if f["minute_0933_ratio"] is not None:
-        reasons.append("9:33单分钟量比 %.2f 倍" % f["minute_0933_ratio"])
-    if sector:
-        reasons.append("概念 %s 上涨 %s/%s 家" % (sector["name"], sector["up"], sector["members"]))
-    return dict(rating, engine=engine, code=stock["code"], name=stock["name"], market=stock["market"],
-                industry=stock.get("industry"), eastmoney_concepts=stock.get("eastmoney_concepts", []),
-                ths_concepts=stock.get("ths_concepts", []), kaipanla_concepts=stock.get("kaipanla_concepts", []), sina_concepts=stock.get('sina_concepts',[]), chains=stock.get("chains", []),
-                quote=stock["quote"], features=f, sector=sector, reasons=reasons, risks=risks)
-
-
-def run_engines(snapshot, cutoff, cfg):
+def run_engines(snapshot, cutoff, cfg, precomputed=None, *, store=None, premarket_summary=None):
     cutoff = stamp(cutoff)
     day, previous, coverage = validate_snapshot(snapshot, cutoff, cfg)
-    values, good, excluded, invalid = {}, [], {}, []
-    quality_failures = 0
-    for stock in snapshot["stocks"]:
-        try:
-            reason = eligible(stock, cutoff, cfg, snapshot["mode"] == "demo")
-            if reason:
-                excluded[stock["code"]] = reason
-                if reason in ("名称缺失", "交易市场分类无效", "证券代码不合法", "证券交易状态不完整", "上市日期缺失", "证券元数据在决策时点尚不可得", "行情未在决策时点可得", "缺少有效行情或官方涨停价", "涨停价或交易规则异常", "行情过期或时间异常"):
-                    quality_failures += 1
-                continue
-            if stock.get("classification") and not known(stock["classification"], cutoff):
-                stock = dict(stock, eastmoney_concepts=[], ths_concepts=[], kaipanla_concepts=[], sina_concepts=[], chains=[])
-            f = features(stock, day, previous, cutoff)
-            good.append(stock)
-            values[stock["code"]] = f
-        except (DataError, ValueError, KeyError, TypeError, ZeroDivisionError):
-            excluded[stock["code"]] = "字段或分钟数据校验失败"
-            invalid.append(stock["code"])
-            quality_failures += 1
-    if quality_failures / max(1, len(snapshot["stocks"])) > 1 - cfg["min_market_coverage"]:
-        raise DataError("有效时效/完整字段覆盖不足；不能把数据失败解释为没有候选")
-    sectors = build_sectors(good, values, cutoff, cfg, snapshot['stocks'])
-    a, leaders = [], []
-    for stock in good:
-        f = values[stock["code"]]
-        sector = best_sector(stock, sectors, cutoff, cfg)
-        rating = score_a(stock, f, sector)
-        if f["at_limit"]:
-            leaders.append((stock, f, sector))
-        vol = f["volume_ratio_0933"]
-        if not (vol is not None and vol >= cfg["a_min_volume_ratio"] and not f["at_limit"]
-                and f["gain_pct"] >= cfg["a_min_gain_pct"] and f["limit_space_pct"] >= cfg["min_limit_space_pct"]
-                and f["pullback_pct"] <= cfg["max_pullback_pct"] and (f["price_slope_pct_per_min"] or 0) > 0
-                and rating["score"] >= cfg["a_threshold"] and rating["confidence"] >= cfg["min_confidence"]):
+    asof = stamp(snapshot['asof'])
+    if precomputed is None or precomputed.day != day:
+        precomputed = prepare_anchors(snapshot, day, asof, store)
+    stocks = {s['code']: s for s in snapshot['stocks']}
+    quotes, excluded = {}, dict(precomputed.exclusions)
+    failure_count = 0
+    # An opening reference that differs from pre-market data requires a rebuild,
+    # never a calculation with mismatched ex-rights inputs.
+    mismatch = any(snapshot['indexes'][k]['pre_close'] != v for k, v in precomputed.index_pre_closes.items())
+    if not mismatch:
+        mismatch = any(code not in precomputed.stocks and reason in ('缺少参考前收盘价','证券元数据在决策时点尚不可得') and
+                       code in stocks and number(stocks[code].get('quote',{}).get('pre_close'))
+                       for code,reason in precomputed.exclusions.items())
+    if not mismatch:
+        mismatch = any(code in stocks and number(stocks[code].get('quote', {}).get('pre_close')) and
+                       stocks[code]['quote']['pre_close'] != a.pre_close for code, a in precomputed.stocks.items())
+    if mismatch:
+        refreshed = prepare_anchors(snapshot, day, asof, store)
+        precomputed.stocks = refreshed.stocks
+        precomputed.index_pre_closes = refreshed.index_pre_closes
+        precomputed.exclusions = refreshed.exclusions
+        excluded = dict(refreshed.exclusions)
+    for code, a in precomputed.stocks.items():
+        s = stocks.get(code, {})
+        if any(s.get(k) for k in ('suspended', 'delisted', 'special_rules', 'no_limit', 'st', 'relisting_first_day', 'delisting_first_day')):
+            excluded[code] = '当日交易状态排除'
             continue
-        a.append(candidate(stock, f, rating, sector, "A"))
-        leaders.append((stock, f, sector))
-    # A broad market rally may produce thousands of triggers. Each concept uses
-    # its strongest trigger; explicit business edges retain their own triggers.
-    # This also gives "leader" a real, stable meaning rather than all-to-all peers.
-    by_code = {item[0]["code"]: item for item in leaders}
-    strongest = {}
-    for trigger in leaders:
-        stock, f, _ = trigger
-        for tag in concept_tags(stock, cutoff, cfg):
-            old = strongest.get(tag)
-            if old is None or (f["gain_pct"], stock["code"]) > (old[1]["gain_pct"], old[0]["code"]):
-                strongest[tag] = trigger
-    selected_leaders = {item[0]["code"]: item for item in strongest.values()}
-    edge_pairs = {}
-    for edge in snapshot.get("relationships", []):
-        if not (edge.get("a") and edge.get("b")):
+        q = s.get('quote', {})
+        if not _quote_ok(q, asof, cfg) or q.get('pre_close') != a.pre_close:
+            excluded[code] = '行情过期或时间异常/字段缺失'
+            failure_count += 1
             continue
-        edge_pairs.setdefault(tuple(sorted((edge["a"], edge["b"]))), []).append(edge)
-        if edge.get("source") and known(edge, cutoff, "published_at"):
-            for code in (edge["a"], edge["b"]):
-                if code in by_code:
-                    selected_leaders[code] = by_code[code]
-    b_by_code = {}
-    for leader, lf, leader_sector in selected_leaders.values():
-        for stock in good:
-            if stock["code"] == leader["code"]:
-                continue
-            f = values[stock["code"]]
-            if lf["gain_pct"] <= f["gain_pct"] + .5:
-                continue  # A follower must not already be stronger than its supposed leader.
-            vol = f["volume_ratio_0933"]
-            if f["at_limit"] or vol is None or vol < cfg["b_min_volume_ratio"]:
-                continue
-            if not (0 < f["gain_pct"] <= cfg["b_max_gain_pct"] and f["limit_space_pct"] >= cfg["b_min_limit_space_pct"]
-                    and f["pullback_pct"] <= cfg["max_pullback_pct"] and (f["price_slope_pct_per_min"] or 0) > 0):
-                continue
-            strength, relations, evidence = relation(leader, stock, edge_pairs.get(tuple(sorted((leader["code"], stock["code"]))), []), cutoff, cfg)
-            if strength < .6:
-                continue
-            shared = concept_tags(leader, cutoff, cfg) & concept_tags(stock, cutoff, cfg)
-            sector_choices = [sectors[tag] for tag in shared if tag in sectors]
-            sector = max(sector_choices, key=lambda x: x["strength"]) if sector_choices else leader_sector if evidence else None
-            if not sector or sector["breadth"] < .6:
-                continue
-            rating = score_b(stock, f, sector, strength, lf)
-            if rating["score"] < cfg["b_threshold"] or rating["confidence"] < cfg["min_confidence"]:
-                continue
-            item = candidate(stock, f, rating, sector, "B")
-            item.update(leader_code=leader["code"], leader_name=leader["name"], leader_industry=leader.get("industry"),
-                        leader_concepts=sorted(concept_tags(leader, cutoff, cfg)),
-                        relationships=relations, relationship_evidence=evidence,
-                        relation_strength=strength, leader_at_limit=lf["at_limit"])
-            item["reasons"].extend(relations)
-            if stock["code"] not in b_by_code or b_by_code[stock["code"]]["score"] < item["score"]:
-                b_by_code[stock["code"]] = item
-    sort_key = lambda item: (-item["score"], item["code"])
-    warnings = list(snapshot.get("warnings", []))
-    if snapshot["mode"] == "demo":
-        warnings.append("全部证券、题材、资金及结果均为虚构合成测试数据；不可用于投资")
-    if invalid:
-        warnings.append("%s 条股票字段无效，已跳过" % len(invalid))
-    partial_minutes = False
-    acquisition = snapshot.get("acquisition", {})
-    if snapshot["mode"]=="live" and acquisition and cutoff >= at(day,"09:33:00"):
-        complete = acquisition.get("complete_same_window_stocks",0)
-        expected = acquisition.get("minute_target_stocks",len(snapshot["stocks"]))
-        if complete/max(1,expected) < cfg.get("min_same_window_coverage",.9):
-            partial_minutes = True
-            warnings.append("同窗分钟覆盖不足：%s/%s；本报告仅反映已取得完整输入的证券，不能断言全市场没有其他候选。"%(complete,expected))
-        for field,label,due in [('complete_minute_0933_stocks','9:33单分钟',at(day,'09:34:00')),
-                                ('complete_daily_history_stocks','截至上一交易日的日线',at(day,'09:30:00'))]:
-            if field in acquisition and cutoff>=due and acquisition[field]/max(1,expected)<cfg.get('min_same_window_coverage',.9):
-                partial_minutes=True
-                warnings.append('%s覆盖不足：%s/%s；未补造缺失指标。'%(label,acquisition[field],expected))
-        if acquisition.get('topic_partial') is True:
-            partial_minutes=True
-            warnings.append('概念成分目录未完整，报告不能代表全市场题材筛选。')
-    if not sectors:
-        warnings.append("无可验证的概念板块样本；无法评估板块共振，补涨引擎不生成候选")
-    return {"day": day, "previous_trade_day": previous, "asof": iso(cutoff), "data_asof": snapshot["asof"],
-            "provider": cfg["provider"], "mode": snapshot["mode"], "source": snapshot["source"],
-            "environment": snapshot.get("environment", "unknown"), "status": "partial" if partial_minutes else "ok" if not invalid else "degraded",
-            "warnings": warnings, "coverage": coverage, "expected_stocks": snapshot["market_coverage"]["expected"],
-            "received_stocks": len(snapshot["stocks"]), "eligible_stocks": len(good), "excluded": excluded,
-            "trigger_count": len(leaders), "sector_leader_count": len(selected_leaders),
-            "engines": {"A": sorted(a, key=sort_key)[:cfg["max_candidates"]],
-                        "B": sorted(b_by_code.values(), key=sort_key)[:cfg["max_candidates"]]},
-            "sectors": sorted(sectors.values(), key=lambda x: -x["strength"]),
-            "observed_pools": {"limit_up": [s["code"] for s in good if values[s["code"]]["at_limit"]],
-                               "broken_limit": [s["code"] for s in good if s["quote"]["high"]>=s["quote"]["upper_limit"]-.005 and not values[s["code"]]["at_limit"]],
-                               "source": "由合格行情样本的当前价、日高与官方涨停价推导，不等同供应商全量涨停/炸板池"},
-            "acquisition": snapshot.get("acquisition", {}),
-            "config": {k: cfg[k] for k in ("a_threshold", "b_threshold", "min_confidence", "min_listing_days", "min_amount")},
-            "disclaimer": "仅量化研究提醒，不构成投资建议、不执行交易、不保证涨停。评分不是概率。"}
+        if (number(q.get('upper_limit')) and abs(q['upper_limit'] - a.upper_limit) > .005 or
+                number(q.get('lower_limit')) and abs(q['lower_limit'] - a.lower_limit) > .005):
+            excluded[code] = '非10%涨跌幅限制'
+            continue
+        quotes[code] = q
+    failure_count += sum(r in ('缺少参考前收盘价','证券元数据在决策时点尚不可得') for r in excluded.values())
+    if failure_count / max(1, len(precomputed.stocks)) > 1 - cfg['min_market_coverage'] + 1e-12:
+        raise DataError('有效时效/完整字段覆盖不足；不能把数据失败解释为没有候选')
+    acfg = cfg.get('anomaly', {})
+    result = evaluate_intraday_batch(precomputed, quotes, snapshot['indexes'], acfg)
+    engines = {'A': result['severe_alerts'], 'B': result['ordinary_alerts']}
+    summary = {}
+    for name, group in (('severe', engines['A']), ('ordinary', engines['B'])):
+        hits = sum(item['triggered'] for item in group)
+        summary[name + '_triggered'], summary[name + '_warning'] = hits, len(group) - hits
+        for item in group:
+            item['quote'] = dict(quotes[item['code']], upper_limit=item['upper_limit'], lower_limit=item['lower_limit'])
+    if premarket_summary is None:
+        brief = build_premarket_brief(precomputed, acfg.get('index_scenarios', (-1., 0., 1.)))
+        premarket_summary = {k: len(v) for k, v in brief['engines'].items()}
+    warnings = []
+    history_incomplete = sum(not a.history_complete for c,a in precomputed.stocks.items() if c in quotes)
+    if history_incomplete:
+        warnings.append(f'{history_incomplete} 只历史参考行情不完整；未跨越未验证缺口计算。')
+    if failure_count or coverage < 1:
+        warnings.append('行情覆盖不完整；缺失证券不等于未触发。')
+    if any(not a.free_float_shares for a in precomputed.stocks.values()):
+        warnings.append('部分证券未提供无限售流通股数；A2 换手规则覆盖可能不足。')
+    report = dict(day=day, previous_trade_day=previous, asof=iso(cutoff), data_asof=snapshot['asof'],
+        provider=cfg['provider'], mode=snapshot['mode'], source=snapshot['source'],
+        environment=snapshot.get('environment', 'unknown'), status='partial' if failure_count or coverage < 1 or history_incomplete else 'ok',
+        warnings=warnings, coverage=coverage, expected_stocks=snapshot['market_coverage']['expected'],
+        received_stocks=len(stocks), eligible_stocks=len(quotes), history_incomplete_stocks=history_incomplete,
+        excluded=excluded, engines=engines, sectors=[],
+        rules_version=RULES_VERSION, compute_ms=result['compute_ms'], summary=summary, premarket_summary=premarket_summary,
+        benchmarks={k: {f: snapshot['indexes'][k].get(f) for f in ('price', 'pre_close', 'timestamp')}
+                    for k in BENCHMARK_BY_EXCHANGE.values()},
+        observed_pools={'limit_up': [c for c, q in quotes.items() if q['price'] >= precomputed.stocks[c].upper_limit - .005],
+                        'broken_limit': [c for c, q in quotes.items() if (q.get('high') or 0) >= precomputed.stocks[c].upper_limit - .005 > q['price']],
+                        'source': '10cm主板有效行情'}, acquisition=snapshot.get('acquisition', {}),
+        config=acfg, disclaimer='仅作量化监测；盘中触发并非正式认定，以收盘价、指数及交易所公告为准。不构成投资建议。')
+    return attach_candidate_context(report, stocks, cutoff)
 
 
 def failure_report(day, cfg, message):
-    return {"day": day, "asof": iso(at(day, "09:35:00")), "data_asof": None, "previous_trade_day": None,
-            "provider": cfg["provider"], "mode": "live", "source": cfg["provider"], "status": "failed",
-            "environment": "unknown", "warnings": [message], "engines": {"A": [], "B": []}, "sectors": [],
-            "excluded": {}, "coverage": 0, "expected_stocks": 0, "received_stocks": 0, "eligible_stocks": 0,
-            "config": {}, "disclaimer": "数据异常，不等于市场没有有效候选；禁止根据本报告推断选股结果。"}
+    return dict(day=day, asof=iso(at(day, '09:35:00')), data_asof=None, previous_trade_day=None,
+         provider=cfg['provider'], mode='live', source=cfg['provider'], status='failed', environment='unknown',
+         warnings=[message], engines={'A': [], 'B': []}, sectors=[], excluded={}, coverage=0,
+         expected_stocks=0, received_stocks=0, eligible_stocks=0, config={}, rules_version=RULES_VERSION,
+         benchmarks={}, compute_ms=None, premarket_summary={}, observed_pools={},
+         summary={level+'_'+status: 0 for level in ('severe', 'ordinary') for status in ('triggered', 'warning')},
+         disclaimer='数据异常，不等于市场没有异动；禁止根据本报告推断正式公告结果。')

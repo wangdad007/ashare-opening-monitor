@@ -1,0 +1,31 @@
+name: ashare-opening-monitor
+
+services:
+  monitor:
+    build:
+      context: .
+      args:
+        INSTALL_RQDATAC: "1"
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ${MONITOR_CONFIG_FILE:-./config.rqsdk.example.json}:/app/config.live.json:ro
+      - ./data:/app/data
+      - ./reports:/app/reports
+    command: ["python", "-m", "ashare_monitor", "--config", "/app/config.live.json", "daemon"]
+  web:
+    profiles: ["web"]
+    build:
+      context: .
+      args:
+        INSTALL_RQDATAC: "0"
+    restart: unless-stopped
+    volumes:
+      - ${MONITOR_CONFIG_FILE:-./config.rqsdk.example.json}:/app/config.live.json:ro
+      # SQLite WAL needs writable -shm mapping when reading; web.py opens SQLite with mode=ro and PRAGMA query_only=ON.
+      - ./data:/app/data
+      - ./reports:/app/reports:ro
+    ports:
+      - "127.0.0.1:8765:8765"
+    command: ["python", "-m", "ashare_monitor.web", "--host", "0.0.0.0", "--port", "8765", "--runtime-dir", "/app"]

@@ -14,18 +14,22 @@ from datetime import date, timedelta
 from pathlib import Path
 from .public_sources import (PublicClient, exchange_calendar, em_pages, sse_list,
     code_for, tencent_quotes, kpl_quotes, em_minutes, em_daily, em_profile, szse_page, normalize_szse_rows, bse_page, normalize_bse_rows, kpl_ranked_topics, tencent_minutes, tencent_daily, tencent_kline, KPL_URL)
+from .base import MarketDataProvider, calendar_bounds, public_trading_dates, is_mainboard_10cm_code
+from ..anomaly import BENCHMARK_BY_EXCHANGE, calc_limit_down_price, calc_limit_up_price
 from .sina import sina_boards, sina_members, sina_daily
 from ..common import DataError, at, iso, now, number, read_json, stamp, listing_age
 
 LOG = logging.getLogger(__name__)
 
 
-class KaipanlaProvider:
+class KaipanlaProvider(MarketDataProvider):
     name = 'kaipanla'
 
     def __init__(self, cfg, store):
         self.cfg, self.store = cfg, store
         self.settings = cfg.get('kaipanla', {})
+        self.main_only = cfg.get('anomaly', {}).get('mainboard_only', True)
+        self.index_client = PublicClient(interval=.25, timeout=self.settings.get('scan_timeout', 3))
         self.bulk = PublicClient(interval=1, timeout=self.settings.get('scan_timeout', 3))
         self.quote_client = PublicClient(interval=.25, timeout=8)
         self.detail_client = PublicClient(interval=self.settings.get('detail_interval', .3), timeout=12)
@@ -68,9 +72,76 @@ class KaipanlaProvider:
     def calendar(self, day):
         return exchange_calendar(day, self.settings.get('calendar_file'))
 
+    def trading_dates(self, start_day, end_day):
+        return public_trading_dates(start_day, end_day, self.settings.get('calendar_file'))
+
+    def _session_dates(self, day):
+        key = 'kaipanla:statutory-calendar:' + day
+        days = self.store.cache_get(key)
+        if days is None:
+            start, end = calendar_bounds(day)
+            days = self.trading_dates(start, end)
+            self.store.cache_set(key, days)
+        return days
+
+    def _benchmarks(self, day, live=False):
+        key = 'kaipanla:statutory-indexes:' + day
+        histories = self.store.cache_get(key)
+        if histories is None:
+            histories = {}
+            for code in BENCHMARK_BY_EXCHANGE.values():
+                try:
+                    rows = tencent_daily(self.index_client, code, day)
+                    histories[code] = [dict(b, pre_close=p['close']) for p,b in zip(rows,rows[1:])]
+                except DataError:
+                    histories[code] = []
+            if all(histories.values()):
+                self.store.cache_set(key, histories)
+        try:
+            quotes = tencent_quotes(self.index_client, list(BENCHMARK_BY_EXCHANGE.values())) if live else {}
+        except DataError:
+            quotes = {}
+        return {c: dict(quotes.get(c, {'pre_close': bars[-1]['close']} if bars else {}), daily=bars)
+                for c,bars in histories.items()}
+
+    def prepared_market(self, day):
+        if not self.prepared or self.prepared['day'] != day:
+            self.prepare(day)
+        stocks = []
+        for s in self.prepared['stocks']:
+            daily = self.details.get(s['code'], {}).get('daily', [])
+            last = max((r for r in daily if r['date'] < day and number(r.get('close'))), key=lambda r:r['date'], default={})
+            pre = last.get('close')  # provisional; opening quote validates ex-rights reference
+            stocks.append(dict(s, daily=daily, quote=dict(pre_close=pre,
+                upper_limit=float(calc_limit_up_price(pre)) if pre else None,
+                lower_limit=float(calc_limit_down_price(pre)) if pre else None)))
+        return dict(self.prepared, stocks=stocks, mode='live', indexes=self._benchmarks(day), trading_dates=self._session_dates(day))
+
+    def enrich_candidates(self, day, codes, asof):
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.settings.get('workers',4))
+        futures = {pool.submit(self._fetch_detail,c,day,False,True,True): c for c in codes}
+        result = {}
+        try:
+            for future in concurrent.futures.as_completed(futures, timeout=45):
+                try:
+                    detail = future.result()
+                except DataError:
+                    continue
+                profile = detail.get('profile', {})
+                result[futures[future]] = dict(minutes=[dict(b, available_at=b['end']) for b in detail.get('minutes', [])
+                    if stamp(b['end'])<=asof], industry=profile.get('industry'),
+                    concepts=profile.get('eastmoney_concepts', []))
+                if profile.get('available_at'):
+                    result[futures[future]]['classification'] = profile
+        except concurrent.futures.TimeoutError:
+            LOG.warning('候选辅助数据达到时间预算；保留全部法定提醒')
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return result
+
     def _universe(self, day, force_refresh=False):
         rows=[]
-        for kind in ('1','8'):
+        for kind in (('1',) if self.main_only else ('1','8')):
             key='exchange:sse:'+day+':'+kind
             data=None if force_refresh else self.store.cache_get(key)
             if data is None:
@@ -104,54 +175,57 @@ class KaipanlaProvider:
         rows+=sz
         # Fetch only xxfcbj=2 (BSE); 0/1 would mix in NEEQ instruments.
         rejected=[]
-        try:
-            bkey='exchange:bse:'+day
-            official=None if force_refresh else self.store.cache_get(bkey)
-            if official is None:
-                first=bse_page(self.meta_client,0)
-                raw=list(first['content']);total=first['totalElements']
-                if not isinstance(total,int) or not 100<=total<=2000 or not 1<=first['totalPages']<=100:
-                    raise DataError('北交所名录总数或分页数异常')
-                for page in range(1,first['totalPages']):
-                    part=bse_page(self.meta_client,page)
-                    if part['totalElements']!=total: raise DataError('北交所分页期间总数变化')
-                    raw+=part['content']
-                if len(raw)!=total or len({r['xxzqdm'] for r in raw})!=total:
-                    raise DataError('北交所名录分页不完整或重复')
-                official=normalize_bse_rows(raw,day)
-                self.store.cache_set(bkey,official)
-            rows+=official
-        except DataError as official_error:
-            LOG.warning('北交所官方名录未就绪，保留供应商分级来源：%s',official_error)
+        if not self.main_only:
             try:
-                bse=em_pages(self.meta_client,'m:0+t:81+s:2048','f12,f13,f14,f26')
-            except DataError:
-                fallback=self.settings.get('vendor_universe_file')
-                if not fallback or not Path(fallback).is_file(): raise
-                data=read_json(fallback)
-                observed=stamp(data['captured_at'])
-                if not data.get('complete') or not 0<=(now()-observed).total_seconds()<=7*86400:
-                    raise DataError('北交所替代证券列表不完整或超过7日有效期') from None
-                bse=[r for r in data['items'] if str(r.get('f12','')).startswith(('43','83','87','88','92'))]
-            for r in bse:
-                raw_date = str(r.get('f26') or '')
+                bkey='exchange:bse:'+day
+                official=None if force_refresh else self.store.cache_get(bkey)
+                if official is None:
+                    first=bse_page(self.meta_client,0)
+                    raw=list(first['content']);total=first['totalElements']
+                    if not isinstance(total,int) or not 100<=total<=2000 or not 1<=first['totalPages']<=100:
+                        raise DataError('北交所名录总数或分页数异常')
+                    for page in range(1,first['totalPages']):
+                        part=bse_page(self.meta_client,page)
+                        if part['totalElements']!=total: raise DataError('北交所分页期间总数变化')
+                        raw+=part['content']
+                    if len(raw)!=total or len({r['xxzqdm'] for r in raw})!=total:
+                        raise DataError('北交所名录分页不完整或重复')
+                    official=normalize_bse_rows(raw,day)
+                    self.store.cache_set(bkey,official)
+                rows+=official
+            except DataError as official_error:
+                LOG.warning('北交所官方名录未就绪，保留供应商分级来源：%s',official_error)
                 try:
-                    c=code_for(str(r['f12']))
-                    d=date(int(raw_date[:4]),int(raw_date[4:6]),int(raw_date[6:8])).isoformat() if raw_date else None
-                    if not c.endswith('.BJ') or (d is not None and d>day): raise ValueError()
-                except (DataError,ValueError,TypeError,KeyError):
-                    rejected.append(r)
-                    continue
-                rows.append({'code':c,'name':r['f14'],'listing_date':d,'market':'BSE','industry':None,
-                    'listing_verification':'vendor_listing_pending_exchange',
-                    'metadata_source':'东方财富北交所供应商名录；未通过官方名录核验'})
+                    bse=em_pages(self.meta_client,'m:0+t:81+s:2048','f12,f13,f14,f26')
+                except DataError:
+                    fallback=self.settings.get('vendor_universe_file')
+                    if not fallback or not Path(fallback).is_file(): raise
+                    data=read_json(fallback)
+                    observed=stamp(data['captured_at'])
+                    if not data.get('complete') or not 0<=(now()-observed).total_seconds()<=7*86400:
+                        raise DataError('北交所替代证券列表不完整或超过7日有效期') from None
+                    bse=[r for r in data['items'] if str(r.get('f12','')).startswith(('43','83','87','88','92'))]
+                for r in bse:
+                    raw_date = str(r.get('f26') or '')
+                    try:
+                        c=code_for(str(r['f12']))
+                        d=date(int(raw_date[:4]),int(raw_date[4:6]),int(raw_date[6:8])).isoformat() if raw_date else None
+                        if not c.endswith('.BJ') or (d is not None and d>day): raise ValueError()
+                    except (DataError,ValueError,TypeError,KeyError):
+                        rejected.append(r)
+                        continue
+                    rows.append({'code':c,'name':r['f14'],'listing_date':d,'market':'BSE','industry':None,
+                        'listing_verification':'vendor_listing_pending_exchange',
+                        'metadata_source':'东方财富北交所供应商名录；未通过官方名录核验'})
         unique = {}
         for r in rows:
+            if self.main_only and (r['market'] != 'MAIN' or not is_mainboard_10cm_code(r['code'])):
+                continue
             if r['listing_date'] is None or r['listing_date'] <= day:
                 if r['code'] in unique:
                     raise DataError('交易所名录中出现重复证券')
                 unique[r['code']] = dict(r, metadata_available_at=iso(now()))
-        if len(unique) < 4000:
+        if len(unique) < (2500 if self.main_only else 4000):
             raise DataError('现行证券名录数量异常，拒绝将部分名录当全市场')
         return list(unique.values()), rejected
 
@@ -161,7 +235,7 @@ class KaipanlaProvider:
             return {'status':'closed','day':day}
         cached = self.store.cache_get('kaipanla:prepared:'+day)
         needs_refresh=bool(cached and cached.get('created_at','')[:10]!=now().date().isoformat() and day==now().date().isoformat())
-        if cached and not needs_refresh and cached.get('metadata_schema')==2:
+        if cached and not needs_refresh and cached.get('metadata_schema')==2 and cached.get('main_only')==self.main_only:
             self.prepared = cached
             self._load_detail_cache()
             return {'status':'cached','stocks':len(cached['stocks']), 'day':day,
@@ -182,7 +256,7 @@ class KaipanlaProvider:
             s['disclosures'] = ref.get('disclosures', [])
             s['catalysts'] = ref.get('catalysts', [])
         self.prepared = {'day':day, 'stocks':stocks, 'calendar':[cal], 'relationships':reference.get('relationships',[]),
-                         'created_at':iso(now()), 'metadata_schema':2, 'rejected_vendor_rows':rejected}
+                         'created_at':iso(now()), 'main_only':self.main_only, 'metadata_schema':2, 'rejected_vendor_rows':rejected}
         self.store.cache_set('kaipanla:prepared:'+day,self.prepared)
         self._load_detail_cache()
         return {'status':'ready','stocks':len(stocks),'day':day,'previous':cal['previous'],
@@ -215,7 +289,8 @@ class KaipanlaProvider:
         # Independent suppliers and clients: an EM circuit does not block Tencent.
         for field,primary,secondary in [
             ('minutes',lambda:tencent_minutes(self.history_client,code),lambda:em_minutes(self.detail_client,code)),
-            ('daily',lambda:sina_daily(self.daily_client,code,day),lambda:tencent_daily(self.tencent_daily_client,code,day))]:
+            ('daily',lambda:em_daily(self.daily_client,code,day) if self.main_only else sina_daily(self.daily_client,code,day),
+                lambda:tencent_daily(self.tencent_daily_client,code,day))]:
             if (field=='daily' and not daily) or (field=='minutes' and not minutes): continue
             try: result[field]=primary()
             except DataError as exc:
@@ -249,7 +324,7 @@ class KaipanlaProvider:
     def warm_history(self, day, limit=None, stop_before=None):
         self.prepare(day)
         stocks = [s for s in self.prepared['stocks'] if not s['st'] and
-            (listing_age(s,day) is None or listing_age(s,day)>=self.cfg['min_listing_days'])]
+            (self.main_only or listing_age(s,day) is None or listing_age(s,day)>=self.cfg.get('min_listing_days',60))]
         total_targets=len(stocks)
         if limit is not None:
             stocks = stocks[:limit]
@@ -265,6 +340,9 @@ class KaipanlaProvider:
                 return False
             cached = self.details.get(s['code'],{})
             minute_ready,daily_ready=self._history_ready(cached,day)
+            if self.main_only:
+                minute_ready = True
+                daily_ready = daily_ready and sum(number(b.get('pre_close')) for b in cached.get('daily',[])) >= 30
             if minute_ready and daily_ready:
                 result['ok']+=1
                 result['complete_history']+=1
@@ -352,12 +430,14 @@ class KaipanlaProvider:
                     break
                 self.queued.add(('quotes',key))
                 self.futures[self.quote_pool.submit(tencent_quotes,self.quote_client,batch)] = ('quotes',key)
+        if self.main_only:
+            return  # Minutes are fetched only after statutory candidates are known.
         ranked=sorted(scan['quotes'].values(),key=lambda q:(-(q['gain_pct'] if q['gain_pct'] is not None else -999),q['code']))
         relevant = [q['code'] for q in ranked if q['gain_pct'] is not None and q['gain_pct']>=self.settings.get('watch_min_gain_pct',.5)]
         # Always rotate the remainder too. Discovery covers the whole universe;
         # uncached minute coverage is reported explicitly, not silently narrowed.
         eligible={s['code'] for s in self.prepared['stocks'] if not s['st'] and
-            (listing_age(s,self.prepared['day']) is None or listing_age(s,self.prepared['day'])>=self.cfg['min_listing_days'])}
+            (listing_age(s,self.prepared['day']) is None or listing_age(s,self.prepared['day'])>=self.cfg.get('min_listing_days',60))}
         # Reserve every fourth slot for the least-recently refreshed target.
         # A fixed gain ordering otherwise repeatedly refreshes the same winners
         # and can starve the rest of the universe indefinitely.
@@ -461,11 +541,12 @@ class KaipanlaProvider:
             self.topics=self.store.cache_get('kaipanla:topics:'+day)
             self.last_topic_load=time.monotonic()
         stocks=[]; fresh=0; with_minutes=0; complete_windows=0; complete_minute33=0; complete_daily=0; missing_quote=[]
+        indexes = self._benchmarks(day, live=True)
         received=now()
         for meta in self.prepared['stocks']:
             code=meta['code'];s=dict(meta);detail=self.details.get(code,{})
             q=self.quotes.get(code,{})
-            s['quote']=q
+            s['quote']={k:v for k,v in q.items() if k!='turnover_pct'}
             s['minutes']=detail.get('minutes',[])
             s['daily']=detail.get('daily',[])
             if s.get('listing_date') is None and s['daily']:
@@ -494,7 +575,7 @@ class KaipanlaProvider:
             previous=self.prepared['calendar'][0]['previous']
             expected={iso(at(d,clock)) for d in (day,previous) for clock in ('09:30:00','09:31:00','09:32:00')}
             actual={b['start'] for b in s['minutes'] if stamp(b['end'])<=received and stamp(b['available_at'])<=received}
-            if not s['st'] and (listing_age(s,day) is not None and listing_age(s,day)>=self.cfg['min_listing_days']):
+            if not s['st'] and (self.main_only or listing_age(s,day) is not None and listing_age(s,day)>=self.cfg.get('min_listing_days',60)):
                 if expected<=actual: complete_windows+=1
                 minute33={iso(at(d,'09:33:00')) for d in (day,previous)}
                 if minute33<=actual: complete_minute33+=1
@@ -502,7 +583,7 @@ class KaipanlaProvider:
                 if len(daily)>=10 and max(b['date'] for b in daily)==previous: complete_daily+=1
             if not q: missing_quote.append(code)
             stocks.append(s)
-        target_count=sum(not s['st'] and (listing_age(s,day) is None or listing_age(s,day)>=self.cfg['min_listing_days']) for s in stocks)
+        target_count=sum(not s['st'] and (self.main_only or listing_age(s,day) is None or listing_age(s,day)>=self.cfg.get('min_listing_days',60)) for s in stocks)
         status={'minute_target_stocks':target_count,'discovery_expected':len(stocks),'discovery_matched':scan['matched'],
             'discovery_blank_rows':scan['blank_rows'],'discovery_match_rate':scan['matched']/max(1,len(stocks)),
             'fresh_timestamped_quotes':fresh,'timestamped_quote_records':len(stocks)-len(missing_quote),
@@ -518,7 +599,7 @@ class KaipanlaProvider:
         topic_warning=['概念目录仅部分完成；已完整核验的板块单独使用，未取得板块不参与评分。' if self.topics.get('membership_scope')=='complete_returned_boards' else '题材来自部分榜单样本，不能将成员涨跌家数当作完整板块广度。'] if self.topics and self.topics.get('partial') else []
         return {'schema_version':1,'mode':'live','asof':iso(received),
             'source':'开盘啦发现 + 腾讯带时戳报价与分钟 + 新浪/腾讯日线（东方财富备用）+ 交易所名录',
-            'calendar':self.prepared['calendar'],'stocks':stocks,'relationships':self.prepared['relationships'],
+            'calendar':self.prepared['calendar'],'trading_dates':self._session_dates(day),'indexes':indexes,'stocks':stocks,'relationships':self.prepared['relationships'],
             'market_coverage':{'expected':len(stocks),'received':len(stocks)},'environment':'unknown',
             'acquisition':status,'warnings':topic_warning+['全市场发现 %s/%s；有效时戳报价 %s；今日有分钟 %s；今日及昨日完整同窗 %s。'%(scan['matched'],len(stocks),fresh,with_minutes,complete_windows),
                 '全市场发现与分钟覆盖分开统计；未取得完整分钟的股票不会凭空获得量比分数。',
@@ -671,7 +752,7 @@ class KaipanlaProvider:
     def history_coverage(self, day):
         self.prepare(day)
         targets=[s for s in self.prepared['stocks'] if not s['st'] and
-            (listing_age(s,day) is None or listing_age(s,day)>=self.cfg['min_listing_days'])]
+            (self.main_only or listing_age(s,day) is None or listing_age(s,day)>=self.cfg.get('min_listing_days',60))]
         rows=[]
         for stock in targets:
             minute,daily=self._history_ready(self.details.get(stock['code'],{}),day)

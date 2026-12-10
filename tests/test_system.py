@@ -7,10 +7,9 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from ashare_monitor.common import DataError, at, iso, load_config, stamp, trade_day
-from ashare_monitor.engine import (A_WEIGHTS, B_WEIGHTS, complete_bars, features, relation,
-                                   rated, run_engines, score_a)
+from ashare_monitor.engine import features, run_engines
 from ashare_monitor.evaluation import evaluate
-from ashare_monitor.mail import approve, approval_fingerprint, preview, render, send
+from ashare_monitor.mail import approve, approval_fingerprint, preview, render, send, send_test_mail
 from ashare_monitor.providers.demo import DEMO_DAY, PREVIOUS, demo_snapshot, demo_outcomes
 from ashare_monitor.providers.http import JsonClient
 from ashare_monitor.providers.tushare import TushareProvider
@@ -64,19 +63,11 @@ class Indicators(Base):
                 b["volume"] = 0
         self.assertIsNone(self.feat()["volume_ratio_0933"])
     def test_previous_trading_day_not_previous_calendar_day(self):
-        monday = "2026-11-30"
-        for stock in self.snapshot["stocks"]:
-            for b in stock["minutes"]:
-                for key in ("start","end","available_at"):
-                    b[key] = b[key].replace(DEMO_DAY,monday).replace(PREVIOUS,DEMO_DAY)
-            for key in ("timestamp","available_at"):
-                stock["quote"][key] = stock["quote"][key].replace(DEMO_DAY,monday)
-            stock["fund_flow"] = None
-        self.snapshot["asof"] = iso(at(monday,"09:35:00"))
-        self.snapshot["calendar"] = [{"date":monday,"is_open":True,"previous":DEMO_DAY}]
-        report = run_engines(self.snapshot,stamp(self.snapshot["asof"]),self.cfg)
-        self.assertEqual(report["previous_trade_day"],DEMO_DAY)
-        self.assertTrue(report["engines"]["A"])
+        monday = '2026-11-30'
+        snapshot = demo_snapshot(monday)
+        report = run_engines(snapshot,stamp(snapshot['asof']),self.cfg)
+        self.assertEqual(report['previous_trade_day'],DEMO_DAY)
+        self.assertTrue(report['engines']['A'])
     def test_duplicate_bar_rejected(self):
         stock=self.snapshot["stocks"][0]
         stock["minutes"].append(copy.deepcopy(stock["minutes"][-1]))
@@ -105,68 +96,38 @@ class Indicators(Base):
 
 
 class Engines(Base):
-    def test_demo_both_engines_nonempty(self):
-        r=self.run_report()
-        self.assertTrue(r["engines"]["A"])
-        self.assertTrue(r["engines"]["B"])
-    def test_exclusion_rules(self):
-        r=self.run_report()
-        codes={x["code"] for v in r["engines"].values() for x in v}
-        for i in (5,9,11,12,13,14):
-            self.assertNotIn(self.snapshot["stocks"][i]["code"],codes)
-    def test_no_limit_up_followers(self):
-        for x in self.run_report()["engines"]["B"]:
-            self.assertFalse(x["features"]["at_limit"])
-            self.assertLessEqual(x["features"]["gain_pct"],self.cfg["b_max_gain_pct"])
-    def test_weights_exactly_100(self):
-        self.assertEqual(sum(A_WEIGHTS.values()),100)
-        self.assertEqual(sum(B_WEIGHTS.values()),100)
-    def test_missing_data_zero_points_and_lower_confidence(self):
-        baseline=self.run_report()["engines"]["A"][0]
-        for stock in self.snapshot["stocks"]:
-            stock["fund_flow"]=None;stock["catalysts"]=[]
-        candidates=self.run_report()["engines"]["A"]
-        self.assertTrue(candidates)
-        result=next(x for x in candidates if x["code"]==baseline["code"])
-        self.assertLess(result["score"],baseline["score"])
-        self.assertLess(result["confidence"],baseline["confidence"])
-        self.assertEqual(result["breakdown"]["资金流入"]["points"],0)
-    def test_same_industry_not_a_relation(self):
-        a,b=self.snapshot["stocks"][0],self.snapshot["stocks"][10]
-        self.assertEqual(a["industry"],b["industry"])
-        self.assertEqual(relation(a,b,[],self.cutoff,self.cfg)[0],0)
-    def test_market_not_a_concept(self):
-        a,b=self.snapshot["stocks"][0],self.snapshot["stocks"][10]
-        a["eastmoney_concepts"]=b["eastmoney_concepts"]=["创业板","沪股通"]
-        a["ths_concepts"]=b["ths_concepts"]=[]
-        self.assertEqual(relation(a,b,[],self.cutoff,self.cfg)[0],0)
-    def test_relationship_requires_source_and_publication(self):
-        a,b=self.snapshot["stocks"][0],self.snapshot["stocks"][10]
-        edge={"a":a["code"],"b":b["code"],"kind":"supply_chain","weight":1}
-        self.assertEqual(relation(a,b,[edge],self.cutoff,self.cfg)[0],0)
-        edge.update(source="licensed",published_at="2026-01-01T00:00:00+08:00")
-        self.assertEqual(relation(a,b,[edge],self.cutoff,self.cfg)[0],1)
-    def test_future_relationship_excluded(self):
-        edge=self.snapshot["relationships"][0]
-        edge["published_at"]=iso(at(DEMO_DAY,"10:00:00"))
-        a,b=self.snapshot["stocks"][0],self.snapshot["stocks"][3]
-        self.assertLess(relation(a,b,[edge],self.cutoff,self.cfg)[0],.95)
-    def test_separate_limit_regimes_use_provider_price(self):
-        r=self.run_report()
-        by={x["market"]:x for x in r["engines"]["A"]}
-        self.assertIn("CHINEXT",by);self.assertIn("BSE",by)
-        self.assertGreater(by["CHINEXT"]["features"]["limit_space_pct"],8)
-        self.assertGreater(by["BSE"]["features"]["limit_space_pct"],15)
-    def test_scores_sorted_and_bounded(self):
-        for items in self.run_report()["engines"].values():
-            self.assertEqual([x["score"] for x in items],sorted([x["score"] for x in items],reverse=True))
-            for x in items:
-                self.assertTrue(0<=x["score"]<=100)
-                self.assertTrue(0<=x["confidence"]<=1)
-    def test_threshold_no_forced_candidates(self):
-        self.cfg["a_threshold"]=100;self.cfg["b_threshold"]=100
-        r=self.run_report()
-        self.assertEqual(r["engines"],{"A":[],"B":[]})
+    def test_demo_both_engines_have_events_and_cross_references(self):
+        r = self.run_report()
+        both = self.snapshot['stocks'][1]['code']
+        a,b = ({c['code']:c for c in r['engines'][k]} for k in ('A','B'))
+        self.assertEqual(a[both]['cross_reference'],'B')
+        self.assertEqual(b[both]['cross_reference'],'A')
+        self.assertIn('S1+', a[both]['rules'])
+        self.assertIn('A1+', b[both]['rules'])
+        self.assertTrue(a[both]['triggered'] and b[both]['triggered'])
+
+    def test_exclusions_and_inclusion_after_ipo_window(self):
+        r = self.run_report()
+        for stock in self.snapshot['stocks'][10:]:
+            self.assertIn(stock['code'],r['excluded'])
+        self.assertIn('上市前5个交易日',r['excluded'][self.snapshot['stocks'][14]['code']])
+
+    def test_triggered_alerts_cannot_be_truncated_or_gated_by_context(self):
+        baseline = self.run_report()
+        self.cfg.update(max_candidates=0, a_threshold=100, b_threshold=100)
+        for s in self.snapshot['stocks']:
+            s.update(minutes=[],fund_flow=None,fundamentals={},catalysts=[])
+        new = self.run_report()
+        for k in ('A','B'):
+            self.assertEqual([x['events'] for x in baseline['engines'][k]],[x['events'] for x in new['engines'][k]])
+            self.assertTrue(new['engines'][k][0]['features']['missing'])
+            self.assertNotIn('score',new['engines'][k][0])
+
+    def test_turning_off_price_warnings_does_not_suppress_triggers(self):
+        self.cfg['anomaly']['push_near_trigger'] = False
+        report = self.run_report()
+        self.assertTrue(all(item['triggered'] for items in report['engines'].values() for item in items))
+        self.assertGreater(report['summary']['severe_triggered'],0)
     def test_future_snapshot_rejected(self):
         with self.assertRaises(DataError): run_engines(self.snapshot,self.cutoff-timedelta(seconds=1),self.cfg)
     def test_stale_snapshot_rejected(self):
@@ -254,18 +215,92 @@ class MailAndPermissions(Base):
     def test_two_subjects_and_fields(self):
         r=self.run_report()
         a=render(r,"A");b=render(r,"B")
-        self.assertIn("潜在涨停股",a[0]);self.assertIn("板块补涨股",b[0])
-        self.assertIn("触发龙头",b[2]);self.assertIn("报告期",a[2]);self.assertIn("模拟演示",a[2])
+        self.assertIn("严重异动",a[0]);self.assertIn("普通异常波动",b[0])
+        self.assertIn("S1 10日同向累计",b[2]);self.assertIn("压制价",a[2]);self.assertIn("模拟演示",a[2]);self.assertIn("换手倍数",b[1])
     def test_html_escaping(self):
         self.snapshot["stocks"][0]["name"]='<script>alert(1)</script>'
         body=render(self.run_report(),"A")[2]
         self.assertNotIn("<script>",body)
         self.assertIn("&lt;script&gt;",body)
+    def test_brief_hierarchy_status_sorting_and_directional_values(self):
+        report = self.run_report()
+        report['engines']['B'].reverse()
+        for engine, header, accent in (('A', '#13243a', '#c92a2a'), ('B', '#183454', '#1d6fa5')):
+            _, text, body = render(report, engine)
+            self.assertIn(f'background:{header};border-top:4px solid {accent}', body)
+            self.assertIn('规则 2026-07-06', body)
+            self.assertIn('2026-11-27 09:35:00', body)
+            self.assertIn('上证A股 000002.SH', body)
+            self.assertIn('深证A股 399107.SZ', body)
+            self.assertIn('行情覆盖 16/16 · 100.0%', body)
+            self.assertIn('有效主板样本', body)
+            self.assertIn('.sm-hide { display: none !important; }', body)
+            overview = body[body.index('一屏速览'):body.index('逐股控异动详情与大盘情景')]
+            self.assertLess(overview.index('已触发'), overview.index('涨停将触发'))
+            self.assertIn('安全压制价', overview)
+            self.assertNotIn('数据提示', body)
+            self.assertEqual(body.count('严重异动可能触发停牌核查'), 1)
+            self.assertEqual(text.count('严重异动可能触发停牌核查'), 1)
+        self.assertIn('最低 9.88 元', body)
+        self.assertIn('color:#15803d">-5.00%', body)
+        self.assertIn('按成交量判定', body)
+        self.assertIn('累计换手 <strong class="num">21.0%', body)
+
+    def test_custom_scenarios_and_escaped_html_fields(self):
+        report = self.run_report()
+        item = report['engines']['A'][0]
+        attack = '<img src=x onerror="bad">'
+        report.update(source=attack, warnings=[attack], rules_version=attack)
+        item.update(code=attack, industry=attack, concepts=[attack], chains=[attack], cross_reference=attack)
+        item['features']['catalysts'] = [
+            {'title': attack, 'source': attack, 'published_at': attack,
+             'url': 'https://example.invalid/?a="x"&b=<x>'},
+            {'title': 'No link', 'url': 'javascript:bad()'},
+            {'title': 'No insecure link', 'url': 'http://example.invalid/'},
+        ]
+        event = item['events'][0]
+        event.update(near_boundary=True, rule=attack)
+        event['scenarios'] += [dict(event['scenarios'][0], index_change_pct=2.5,
+                                    limit_up_triggers=False, limit_down_triggers=True)]
+        body = render(report, 'A')[2]
+        self.assertNotIn('<img', body)
+        self.assertGreaterEqual(body.count('&lt;img src=x onerror=&quot;bad&quot;&gt;'), 10)
+        self.assertIn('href="https://example.invalid/?a=&quot;x&quot;&amp;b=&lt;x&gt;"', body)
+        self.assertNotIn('href="javascript:', body)
+        self.assertNotIn('href="http:', body)
+        self.assertIn('数据提示', body)
+        self.assertIn('大盘 +2.5%', body)
+        self.assertIn('跌停触', body)
+        self.assertIn('⚠ 临近舍入边界', body)
+
+    def test_brief_handles_legacy_and_failed_reports(self):
+        report = self.run_report()
+        item = report['engines']['A'][0]
+        item.pop('primary_rule')
+        self.assertIn('S2+ · 已触发', render(report, 'A')[2])
+        report['engines']['A'] = [{'code': '600000.SH', 'name': '旧版证券', 'score': 42,
+                                   'quote': {'price': 12.34}, 'features': {'gain_pct': -1.25}}]
+        for key in ('rules_version', 'eligible_stocks', 'benchmarks', 'compute_ms'):
+            report.pop(key)
+        _, text, body = render(report, 'A')
+        for output in (text, body):
+            self.assertIn('旧版留档', output)
+            self.assertIn('旧版研究评分：42.00分', output)
+            self.assertIn('12.34', output)
+        self.assertNotIn('涨停触', body)
+        report.update(mode='live', status='failed', engines={'A': [], 'B': []})
+        subject, text, body = render(report, 'A')
+        self.assertTrue(subject.startswith('[数据异常]'))
+        self.assertIn('background:#fef2f2', body)
+        self.assertIn('不能判断全市场无候选', body)
+        self.assertNotIn('一屏速览', body)
+
     def test_no_candidates_still_two_emails(self):
-        self.cfg["a_threshold"]=100;self.cfg["b_threshold"]=100
+        self.snapshot['stocks'] = [self.snapshot['stocks'][9]]
+        self.snapshot['market_coverage']['expected'] = 1
         r=self.run_report();folder=preview(r,self.cfg,self.store)
         for engine in ("A","B"):
-            self.assertIn("没有符合阈值",(folder/(engine+".html")).read_text())
+            self.assertIn("未发现符合规则",(folder/(engine+".html")).read_text())
     def test_demo_never_sent_even_if_enabled(self):
         self.cfg["email"]["enabled"]=True
         with patch("smtplib.SMTP_SSL") as smtp:
@@ -308,6 +343,43 @@ class MailAndPermissions(Base):
             first=send(r,self.cfg,self.store);second=send(r,self.cfg,self.store)
             self.assertTrue(all("uncertain" in x for x in first.values()))
             self.assertTrue(all("skipped" in x for x in second.values()))
+    def test_send_test_mail_check_only_and_demo_pair_without_polluting_deliveries(self):
+        with patch.dict(os.environ,self.mail_env(),clear=False),patch("smtplib.SMTP_SSL") as smtp:
+            conn=smtp.return_value
+            conn.send_message.return_value={}
+            chk=send_test_mail(self.cfg,check_only=True)
+            self.assertEqual(chk["status"],"login_ok")
+            self.assertFalse(chk["sent"])
+            conn.noop.assert_called_once()
+            conn.send_message.assert_not_called()
+            sent=send_test_mail(self.cfg,check_only=False,sample_report=self.run_report())
+            self.assertEqual(sent["status"],"sent")
+            self.assertEqual(len(sent["messages"]),2)
+            self.assertEqual(conn.send_message.call_count,2)
+            for call in conn.send_message.call_args_list:
+                self.assertTrue(call.args[0]["Subject"].startswith("[SMTP通道测试] "))
+            self.assertEqual(self.store.db.execute("SELECT count(*) FROM deliveries").fetchone()[0],0)
+    def test_send_test_mail_starttls_ping_and_auth_error_redacts_password(self):
+        import smtplib
+        env=dict(self.mail_env(),SMTP_PORT="587",SMTP_SSL="false",SMTP_PASSWORD="SUPER_SECRET_SMTP_PASS")
+        with patch.dict(os.environ,env,clear=False),patch("smtplib.SMTP") as smtp:
+            conn=smtp.return_value
+            conn.send_message.return_value={}
+            sent=send_test_mail(self.cfg,check_only=False)
+            self.assertEqual(sent["status"],"sent")
+            self.assertFalse(sent["ssl"])
+            conn.starttls.assert_called_once()
+            self.assertEqual(conn.send_message.call_count,1)
+            ping = conn.send_message.call_args.args[0].get_body(preferencelist=('html',)).get_content()
+            self.assertIn('background:#1e293b;border-top:4px solid #2563eb', ping)
+            self.assertNotIn('一屏速览', ping)
+            self.assertIn('approve-preview --confirm', ping)
+        with patch.dict(os.environ,env,clear=False),patch("smtplib.SMTP") as smtp:
+            smtp.return_value.login.side_effect=smtplib.SMTPAuthenticationError(535,b"bad SUPER_SECRET_SMTP_PASS")
+            with self.assertRaises(DataError) as err:
+                send_test_mail(self.cfg,check_only=True)
+            self.assertIn("授权码",str(err.exception))
+            self.assertNotIn("SUPER_SECRET_SMTP_PASS",str(err.exception))
     def test_http_requires_https_and_no_credentials_in_url(self):
         for url in ("http://example.invalid/api","https://user:password@example.invalid/api","https://example.invalid/api?token=x"):
             with self.assertRaises(DataError):JsonClient().request(url)
@@ -328,13 +400,13 @@ class MailAndPermissions(Base):
 class MoreRuntimeChecks(Base):
     def test_ma5_continuous_trend_and_volume_resonance(self):
         f=self.feat()
-        self.assertTrue(f["ma5_continuously_rising"])
-        self.assertTrue(f["intraday_volume_rising"])
-        self.assertEqual(f["volume_price_resonance_ratio"],1)
+        self.assertFalse(f['ma5_continuously_rising'])
+        self.assertFalse(f['intraday_volume_rising'])
+        self.assertEqual(f['volume_price_resonance_ratio'],0)
     def test_limit_pool_is_derived_and_labeled(self):
         r=self.run_report()
-        self.assertIn(self.snapshot["stocks"][5]["code"],r["observed_pools"]["limit_up"])
-        self.assertIn("不等同",r["observed_pools"]["source"])
+        self.assertIn(self.snapshot["stocks"][4]["code"],r["observed_pools"]["limit_up"])
+        self.assertIn("主板",r["observed_pools"]["source"])
     def test_freeze_idempotent_across_restart(self):
         self.store.snapshot(self.snapshot,"demo",self.cutoff)
         first=freeze(self.store,self.cfg,DEMO_DAY)
@@ -390,13 +462,20 @@ class SchedulerFlow(Base):
         provider=MagicMock()
         provider.calendar.return_value=self.snapshot["calendar"][0]
         provider.snapshot.return_value=self.snapshot
-        times=[current,current,at(DEMO_DAY,"09:35:00"),at(DEMO_DAY,"09:35:01"),at(DEMO_DAY,"09:36:00"),KeyboardInterrupt]
+        for index in self.snapshot['indexes'].values():
+            index.update(timestamp=iso(current),available_at=iso(current))
+        provider.enrich_candidates.return_value={}
+
+        times=[current,current,at(DEMO_DAY,"09:35:00"),at(DEMO_DAY,"09:35:01"),at(DEMO_DAY,"09:35:02"),at(DEMO_DAY,"09:36:00"),KeyboardInterrupt]
         with patch("ashare_monitor.scheduler.now",side_effect=times),patch("ashare_monitor.scheduler.time.sleep"),patch("ashare_monitor.scheduler.signal.signal"),patch("smtplib.SMTP_SSL") as smtp:
             with self.assertRaises(KeyboardInterrupt):daemon(self.cfg,self.store,provider)
             smtp.assert_not_called()
         self.assertIsNotNone(self.store.job(DEMO_DAY,"checkpoint_0933"))
         job=self.store.job(DEMO_DAY,"frozen_0935")
         self.assertEqual(job["status"],"ok")
+        provider.enrich_candidates.assert_called_once()
+        report = self.store.get_report(job["report_id"])
+        self.assertEqual(set(provider.enrich_candidates.call_args.args[1]),{r["code"] for items in report["engines"].values() for r in items})
         self.assertEqual(self.store.job(DEMO_DAY,"mail_attempted")["status"],"preview_only")
         self.assertEqual(self.store.get_report(job["report_id"])["phase"],"frozen_0935")
 

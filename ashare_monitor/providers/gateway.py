@@ -1,9 +1,10 @@
 import os
 from ..common import DataError, iso, trade_day
 from .http import JsonClient
+from .base import MarketDataProvider, normalize_snapshot_schema, to_standard_code
 
 
-class GatewayProvider:
+class GatewayProvider(MarketDataProvider):
     """A normalized batch gateway for a user's licensed market-data service."""
     name = "gateway"
 
@@ -25,15 +26,26 @@ class GatewayProvider:
         result = self.call("calendar", date=day)
         return trade_day(result.get("calendar", []), day)
 
+    def trading_dates(self, start_day, end_day):
+        data = self.call("calendar", start_date=start_day, end_date=end_day)
+        return sorted(set(data.get('trading_dates', [r['date'] for r in data.get('calendar', []) if r.get('is_open')])))
+
+    def enrich_candidates(self, day, codes, asof):
+        if not codes:
+            return {}
+        result = self.call('enrich_candidates', date=day, codes=list(codes), asof=iso(asof))
+        return {to_standard_code(code): item for code, item in result.get('stocks', result).items()}
+
     def prepare(self, day):
         self.calendar(day)
-        return self.call("prepare", date=day)
+        data = self.call("prepare", date=day)
+        return normalize_snapshot_schema(data) if isinstance(data.get("stocks"), list) else data
 
     def snapshot(self, asof):
         data = self.call("snapshot", asof=iso(asof))
         if data.get("mode") != "live":
             raise DataError("真实行情网关不可返回模拟数据")
-        return data
+        return normalize_snapshot_schema(data)
 
     def probe(self):
         return self.call("capabilities")

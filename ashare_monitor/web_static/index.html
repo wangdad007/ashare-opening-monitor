@@ -21,7 +21,10 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
 <div class="workspace-label">研究工作台 <span>本机</span></div>
 <nav id="navigation">
 <a href="#overview" data-route="overview"><svg><use href="/icons.svg#overview"/></svg><span>监控总览</span></a>
+<a href="#premarket" data-route="premarket"><svg aria-hidden="true"><use href="/icons.svg#sunrise"/></svg><span>盘前简报</span></a>
 <a href="#candidates" data-route="candidates"><svg><use href="/icons.svg#layers"/></svg><span>双引擎候选</span></a>
+<a href="#notices" data-route="notices"><svg aria-hidden="true"><use href="/icons.svg#clipboard"/></svg><span>公告与台账</span></a>
+<a href="#evaluations" data-route="evaluations"><svg aria-hidden="true"><use href="/icons.svg#chart"/></svg><span>前向评估</span></a>
 <a href="#health" data-route="health"><svg><use href="/icons.svg#pulse"/></svg><span>数据健康</span><span class="nav-indicator" id="health-dot" hidden></span></a>
 <a href="#reports" data-route="reports"><svg><use href="/icons.svg#file"/></svg><span>历史报告</span></a>
 <a href="#logs" data-route="logs"><svg><use href="/icons.svg#terminal"/></svg><span>运行日志</span></a>
@@ -37,14 +40,14 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
 <div class="topbar-right"><span class="service-status" id="service-status"><i></i>正在连接</span><span class="top-divider"></span><span class="timezone">北京时间 <span id="clock">--:--:--</span></span><span class="device-avatar" title="本机只读工作台"><svg><use href="/icons.svg#monitor"/></svg></span></div>
 </header>
 <main id="main" tabindex="-1">
-<div class="page-heading"><div><h1 id="page-title">监控总览</h1><p id="page-description">从开盘采集到双引擎筛选，每一步都有据可查。</p></div><div class="page-actions"><label class="date-control"><svg><use href="/icons.svg#calendar"/></svg><span class="sr-only">查看日期</span><input type="date" id="day-picker" aria-label="查看日期"></label><button class="button" id="refresh-button"><svg><use href="/icons.svg#refresh"/></svg><span>刷新数据</span></button></div></div>
+<div class="page-heading"><div><h1 id="page-title">监控总览</h1><p id="page-description">从开盘采集到双引擎筛选，每一步都有据可查。</p></div><div class="page-actions"><label class="date-control"><svg><use href="/icons.svg#calendar"/></svg><span class="sr-only">查看日期</span><input type="date" id="day-picker" aria-label="查看日期"></label><select id="day-quick-select" aria-label="快捷切换有记录日期"><option value="">有记录日期</option></select><button class="button" id="refresh-button"><svg><use href="/icons.svg#refresh"/></svg><span>刷新数据</span></button></div></div>
 <div id="connection-error" class="connection-error" role="alert" hidden></div>
 <div class="scope-note" id="scope-note"></div>
 <div id="content" aria-busy="true"><div class="initial-skeleton"><div></div><div></div><div></div></div><p class="loading-copy">正在读取本地监控数据…</p></div>
-<footer class="footer"><span><svg><use href="/icons.svg#shield"/></svg>仅供量化研究，不构成投资建议。评分不是涨停概率，不执行交易。</span><span id="updated-at">等待首次读取</span></footer>
+<footer class="footer"><span><svg><use href="/icons.svg#shield"/></svg>仅供量化研究，不构成投资建议。盘中触发不等于交易所正式认定，不执行交易。</span><span id="updated-at">等待首次读取</span></footer>
 </main>
 </div>
 </div>
-<dialog id="report-dialog" aria-labelledby="dialog-title"><div class="dialog-header"><div><h2 id="dialog-title">报告详情</h2><p id="dialog-subtitle"></p></div><button class="icon-button" id="close-dialog" aria-label="关闭报告"><svg><use href="/icons.svg#close"/></svg></button></div><div id="dialog-content"></div></dialog>
-<div class="toast" id="toast" role="status" hidden></div>
+<dialog id="report-dialog" aria-labelledby="dialog-title"><div class="dialog-header"><div><h2 id="dialog-title">报告详情</h2><p id="dialog-subtitle"></p></div><button class="icon-button" id="close-dialog" aria-label="关闭详情弹窗"><svg><use href="/icons.svg#close"/></svg></button></div><div id="dialog-content"></div></dialog>
+<div class="toast" id="toast" role="status"></div>
 </body></html>

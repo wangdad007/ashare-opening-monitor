@@ -3,14 +3,15 @@ import logging
 import signal
 import time
 from pathlib import Path
-from .common import DataError, at, iso, now
-from .engine import failure_report, run_engines
+from .common import DataError, at, iso, now, stamp
+from .engine import enrich_report, failure_report, prepare_anchors, run_engines
+from .premarket import make_brief, write_brief
 from .mail import preview, send
 
 LOG = logging.getLogger(__name__)
 
 
-def freeze(store, cfg, day, phase="frozen_0935"):
+def freeze(store, cfg, day, phase="frozen_0935", *, provider=None, anchors=None, premarket_summary=None):
     existing = store.job(day, "frozen_0935")
     if existing:
         return store.get_report(existing["report_id"])
@@ -22,7 +23,9 @@ def freeze(store, cfg, day, phase="frozen_0935"):
     else:
         sid, payload = snapshot
         try:
-            report = run_engines(payload, cutoff, cfg)
+            report = run_engines(payload, cutoff, cfg, anchors, store=store, premarket_summary=premarket_summary)
+            if provider is not None:
+                enrich_report(provider, report, cutoff, {s['code']:s for s in payload['stocks']})
         except DataError as exc:
             report = failure_report(day, cfg, str(exc))
     report = store.save_report(report, phase, sid)
@@ -51,12 +54,14 @@ def daemon(cfg, store, provider):
     next_score = 0.
     next_calendar = 0.
     calendar_day, calendar = None, None
+    anchors, premarket_summary = None, None
     try:
         while not stopped[0]:
             current = now()
             day, clock = current.date().isoformat(), current.strftime("%H:%M:%S")
             if calendar_day != day:
                 calendar, calendar_day, next_calendar = None, day, 0.
+                anchors, premarket_summary = None, None
             if calendar is None and time.monotonic() >= next_calendar:
                 try:
                     calendar = provider.calendar(day)
@@ -68,12 +73,13 @@ def daemon(cfg, store, provider):
                 time.sleep(5)
                 continue
             # Cold full-market minute history may take >1 hour; prepare early.
-            if "07:30:00" <= clock < "09:29:30" and not store.job(day, "prepared"):
+            if ("09:20:00" <= clock < "09:29:30" or
+                    cfg["provider"] == "kaipanla" and "07:30:00" <= clock < "09:20:00") and not store.job(day, "prepared"):
                 retry = store.job(day, "prepare_retry") or {}
                 if time.time() >= retry.get("after", 0):
                     try:
                         result = provider.prepare(day)
-                        store.job(day, "prepared", result)
+                        store.job(day, "prepared", {k:v for k,v in result.items() if k in ('status','day','previous') or k=='stocks' and isinstance(v,int)})
                         LOG.info("当日证券元数据就绪；分钟/日线覆盖另行核验")
                     except DataError as exc:
                         LOG.error("预热失败：%s", exc)
@@ -105,6 +111,17 @@ def daemon(cfg, store, provider):
                     except DataError as exc:
                         LOG.error("资料预热未完成：%s",exc)
                         store.job(day,"data_warm_retry",{"after":time.time()+300})
+            if "09:20:00" <= clock < "09:29:50" and anchors is None and store.job(day, 'prepared'):
+                retry = store.job(day,'premarket_retry') or {}
+                if time.time() >= retry.get('after',0):
+                    try:
+                        anchors, brief = make_brief(provider,store,cfg,day)
+                        write_brief(brief,cfg['reports_dir'])
+                        premarket_summary = {k:len(v) for k,v in brief['engines'].items()}
+                        store.job(day,'premarket_brief',{'status':'ready','stocks':len(anchors.stocks)})
+                    except DataError as exc:
+                        LOG.warning('盘前简报不可用：%s',exc)
+                        store.job(day,'premarket_retry',{'after':time.time()+60})
             if "09:30:00" <= clock < "09:35:00" and time.monotonic() >= next_poll:
                 started = time.monotonic()
                 try:
@@ -126,9 +143,11 @@ def daemon(cfg, store, provider):
                         next_score = time.monotonic()+cfg.get("score_seconds",5)
                         # Evaluate every poll, not only at 09:35. Early incomplete
                         # windows remain missing rather than being extrapolated.
-                        interim = run_engines(payload, received, cfg)
+                        if anchors is None:
+                            anchors = prepare_anchors(payload,day,stamp(payload['asof']),store)
+                        interim = run_engines(payload, received, cfg, anchors, store=store, premarket_summary=premarket_summary or {})
                         interim = store.save_report(interim,"poll",sid)
-                        LOG.info("实时评分 A=%s B=%s",len(interim["engines"]["A"]),len(interim["engines"]["B"]))
+                        LOG.info("盘中异动 A=%s B=%s",len(interim["engines"]["A"]),len(interim["engines"]["B"]))
                         if received >= at(day,"09:33:00") and not store.job(day,"checkpoint_0933"):
                             store.job(day,"checkpoint_0933",{"report_id":interim["id"]})
                 except DataError as exc:
@@ -139,7 +158,8 @@ def daemon(cfg, store, provider):
             if clock>="09:35:00" and cfg["provider"]=="kaipanla" and provider.streaming:
                 provider.stop_stream(wait=True)
             if "09:35:00" <= clock <= "09:37:00" and not store.job(day,"frozen_0935"):
-                report = freeze(store,cfg,day)
+                report = freeze(store,cfg,day,provider=provider,anchors=anchors,premarket_summary=premarket_summary)
+                clock = now().strftime("%H:%M:%S")
                 LOG.info("9:35候选已冻结 status=%s A=%s B=%s",report["status"],len(report["engines"]["A"]),len(report["engines"]["B"]))
             if "09:36:00" <= clock <= "09:37:00" and store.job(day,"frozen_0935") and not store.job(day,"mail_attempted"):
                 job = store.job(day,"frozen_0935")
@@ -181,6 +201,31 @@ def daemon(cfg, store, provider):
                     except DataError as exc:
                         LOG.error("后续路径评估失败：%s",exc)
                         store.job(day,"evaluation_retry",{"after":time.time()+300})
+            if "17:30:00" <= clock <= "18:30:00" and not store.job(day,'official_reconcile'):
+                retry = store.job(day,'official_retry') or {}
+                if time.time() >= retry.get('after',0):
+                    from datetime import date, timedelta
+                    from .official_notices import reconcile_day, sync_notices_to_store
+                    try:
+                        date_min = min([day]+[r['day'] for r in store.get_official_notices()])
+                        date_max = (date.fromisoformat(day)+timedelta(days=14)).isoformat()
+                        try:
+                            dates = provider.trading_dates(date_min,date_max)
+                        except DataError:
+                            dates = None  # shipped official calendar, when available
+                        synced = sync_notices_to_store(store,[day],trading_dates=dates)
+                        frozen = store.job(day,'frozen_0935')
+                        report = store.get_report(frozen['report_id']) if frozen else None
+                        comparison = None
+                        if report and report['status'] != 'failed' and report.get('rules_version'):
+                            events = [dict(event,code=row['code']) for group in report['engines'].values()
+                                      for row in group for event in row.get('events', [])]
+                            comparison = reconcile_day(store,day,events)
+                        store.job(day,'official_reconcile',dict(synced,status='ready',comparison=comparison,
+                                  comparison_source='09:35 intraday; differences are not necessarily calculation errors'))
+                    except DataError as exc:
+                        LOG.warning('官方公告同步待重试：%s',exc)
+                        store.job(day,'official_retry',{'after':time.time()+300})
             # Do not send stale reports when the machine wakes up after the agreed window.
             if clock > "09:37:00" and not store.job(day,"missed_checked"):
                 if not store.job(day,"frozen_0935"):

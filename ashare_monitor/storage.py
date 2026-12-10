@@ -1,4 +1,5 @@
 import json
+from dataclasses import asdict, is_dataclass
 import sqlite3
 import uuid
 from pathlib import Path
@@ -31,6 +32,10 @@ class Store:
           CREATE TABLE IF NOT EXISTS deliveries (
             day TEXT, engine TEXT, target TEXT, report_id TEXT, status TEXT,
             updated_at TEXT, PRIMARY KEY(day,engine,target));
+          CREATE TABLE IF NOT EXISTS official_notices (
+            day TEXT, code TEXT, rule TEXT, payload TEXT, PRIMARY KEY(day,code,rule));
+          CREATE TABLE IF NOT EXISTS official_notice_days (day TEXT PRIMARY KEY, notice_count INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS anomaly_states (code TEXT PRIMARY KEY, payload TEXT);
           CREATE TABLE IF NOT EXISTS evaluations (report_id TEXT, created_at TEXT, payload TEXT);
         ''')
         self.db.commit()
@@ -41,6 +46,47 @@ class Store:
                         stamp(row['asof']).isoformat(timespec="microseconds"),
                         stamp(row['received_at']).isoformat(timespec="microseconds"),row['id']))
                 self.db.execute("INSERT INTO cache VALUES (?,?)",('storage:microsecond_timestamps:v1','true'))
+
+    def _write_official_notices(self, notices):
+        for notice in notices:
+            n = asdict(notice) if is_dataclass(notice) else notice
+            self.db.execute("INSERT OR REPLACE INTO official_notices VALUES (?,?,?,?)",
+                            (n['day'], n['code'], n['rule'], canonical(n)))
+
+    def save_official_notices(self, notices):
+        with self.db:
+            self._write_official_notices(notices)
+
+    def get_official_notices(self, day=None, code=None):
+        filters = {k: v for k, v in (('day', day), ('code', code)) if v is not None}
+        query = "SELECT payload FROM official_notices"
+        if filters:
+            query += " WHERE " + " AND ".join(k + "=?" for k in filters)
+        return [json.loads(r[0]) for r in self.db.execute(query + " ORDER BY day,code,rule", tuple(filters.values()))]
+
+    def _write_anomaly_states(self, states):
+        for state in states:
+            row = asdict(state) if is_dataclass(state) else state
+            self.db.execute("INSERT OR REPLACE INTO anomaly_states VALUES (?,?)", (row['code'], canonical(row)))
+
+    def save_anomaly_state(self, state):
+        with self.db:
+            self._write_anomaly_states([state])
+
+    def get_anomaly_states(self, codes=None):
+        wanted = set(codes) if codes is not None else None
+        return {code: json.loads(payload) for code, payload in self.db.execute("SELECT code,payload FROM anomaly_states")
+                if wanted is None or code in wanted}
+
+    def get_official_notice_days(self, before=None):
+        query = "SELECT day FROM official_notice_days"
+        return [r[0] for r in self.db.execute(query + " WHERE day < ?", (before,))] if before else [
+            r[0] for r in self.db.execute(query)]
+
+    def official_notice_status(self):
+        count, latest = self.db.execute("SELECT COUNT(*),MAX(day) FROM official_notice_days").fetchone()
+        states = self.db.execute("SELECT COUNT(*) FROM anomaly_states").fetchone()[0]
+        return dict(synced_days=count, latest_date=latest, states=states)
 
     def save_scan(self, day, scan, received_at):
         with self.db:

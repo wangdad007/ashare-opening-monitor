@@ -132,18 +132,19 @@ def parse_tencent(raw, requested, received=None):
     result = {}
     for tag, payload in re.findall(r'v_([a-z]{2}\d{6})="([^"\r\n]*)";', text):
         fields = payload.split('~')
-        if len(fields) < 49 or not fields[2].isdigit():
+        if len(fields) < 39 or not fields[2].isdigit():
             continue
         try:
-            code = code_for(fields[2])
+            code = {'sh000002': '000002.SH', 'sz399107': '399107.SZ'}.get(tag) or code_for(fields[2])
         except DataError:
             continue
-        if code not in requested or symbol(code) != tag or code in result:
+        if code not in requested or symbol(code) != tag or code in result or fields[2] != code[:6]:
             continue
         try:
             timestamp = datetime.strptime(fields[30], '%Y%m%d%H%M%S').replace(tzinfo=TZ)
         except ValueError:
             continue
+        fields.extend([''] * max(0, 49 - len(fields)))
         price, prev, upper = (numeric(fields[i]) for i in (3, 4, 47))
         if not price or price <= 0 or not prev or prev <= 0:
             continue
@@ -324,7 +325,9 @@ def em_daily(client, code, day):
         if len(p)>=7 and p[0] < day:
             result.append({'date':p[0], 'open':numeric(p[1]), 'close':numeric(p[2]),
                 'high':numeric(p[3]), 'low':numeric(p[4]), 'volume':numeric(p[5])*100 if numeric(p[5]) is not None else None,
-                'amount':numeric(p[6]), 'available_at':iso(now()), 'source':'东方财富不复权日线'})
+                'amount':numeric(p[6]), 'pre_close':round(numeric(p[2]) - numeric(p[9]), 2)
+                if len(p)>9 and numeric(p[2]) is not None and numeric(p[9]) is not None else None,
+                'available_at':iso(now()), 'source':'东方财富不复权日线（参考价=收盘减涨跌额）'})
     return result
 
 

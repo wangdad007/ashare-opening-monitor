@@ -12,7 +12,10 @@ def create(cfg, store):
     if name == "gateway":
         from .gateway import GatewayProvider
         return GatewayProvider(cfg, store)
+    if name == "rqsdk":
+        from .rqsdk import RqsdkProvider
+        return RqsdkProvider(cfg, store)
     if name == "tushare":
         from .tushare import TushareProvider
         return TushareProvider(cfg, store)
-    raise DataError("provider 只能是 demo、gateway、tushare、kaipanla")
+    raise DataError("provider 只能是 demo、gateway、tushare、kaipanla、rqsdk")

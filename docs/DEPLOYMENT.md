@@ -119,17 +119,40 @@ journalctl -u ashare-monitor -f
 
 不要用 root 运行数据采集。停止使用 `sudo systemctl disable --now ashare-monitor`。
 
-### Docker（构建文件已交付，本环境未验证 Docker 运行）
+### 云服务器：Docker Compose + RQSDK（Linux x86_64 / ARM64）
+
+在项目根目录准备 `RQDATAC_LICENSE`：若尚无 `.env`，从 `.env.example` 复制并用编辑器填入米筐授权。不要提交或输出 `.env`；镜像不复制该文件。Compose 将其注入 `monitor`，不传给只读 `web`。保留 `config.rqsdk.example.json` 中的 `email.enabled: false`。
 
 ```sh
-docker build -t ashare-opening-monitor .
-docker run --name ashare-monitor --restart unless-stopped --env-file .env \
-  -v "$PWD/config.json:/app/config.json:ro" \
-  -v "$PWD/data:/app/data" -v "$PWD/reports:/app/reports" \
-  ashare-opening-monitor
+chmod 600 .env
+mkdir -p data reports
+sudo chown 10001:10001 data reports
+# 若迁移了现有数据库或报告，也要让容器 UID 10001 能读写已有文件。
+
+docker compose build monitor
+# PyPI 连接慢时，改用以下构建命令：
+# docker compose build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple monitor
+
+docker compose run --rm monitor python -m ashare_monitor --config /app/config.live.json probe
+# 将此日期设为米筐交易日历确认的目标日期。
+TRADE_DAY=2026-12-10
+docker compose run --rm monitor python -m ashare_monitor --config /app/config.live.json prepare --date "$TRADE_DAY"
+docker compose run --rm monitor python -m ashare_monitor --config /app/config.live.json premarket-brief --date "$TRADE_DAY"
+docker compose up -d monitor
 ```
 
-先将 config.provider 改成真实源，确保挂载 data/reports 对容器 UID 10001 可写。镜像不会复制 .env、PDF 或历史报告；凭据由运行时环境注入。
+先确认 `probe` 为 `ready` / `live_verified: true` 并查看 `quota`，再启动调度。盘后重建的盘前简报会明确标记，不等同于盘前实测；缺少集合竞价行情时，参考价以前一交易日收盘价估算。默认 3 秒轮询、5 秒评分；请在实际云主机于 09:30–09:35 检查报价时效、覆盖率与配额。`docker compose config --quiet` 可验证配置而不输出凭据；不要把未加 `--quiet` 的渲染配置贴到日志或聊天中。
+
+可选：启动只读工作台，然后在**本机**用 SSH 转发访问：
+
+```sh
+# 云服务器（与 monitor 同时运行）
+docker compose --profile web up -d web
+# 本机（保持会话打开）
+ssh -L 8765:127.0.0.1:8765 user@server
+```
+
+浏览器打开 `http://127.0.0.1:8765`。只发布服务器回环地址，配置与报告只读挂载，`data` 目录因 SQLite WAL 模式需要映射 `-shm` 文件而保留可写（工作台代码本身强制以 `mode=ro` 和 `PRAGMA query_only=ON` 只读打开，不会修改业务数据）。工作台没有认证，不要改成公网绑定、经反向代理公开或对不受信任的容器开放；`Host` 检查不替代认证。`INSTALL_RQDATAC=0` 可构建不含可选 SDK 的镜像（例如工作台）；核心 Python 包仍无运行依赖。
 
 ## 5. 留档、评估与维护
 

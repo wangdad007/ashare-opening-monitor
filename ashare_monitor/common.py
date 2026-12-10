@@ -90,16 +90,34 @@ def load_env(path):
 def load_config(path):
     cfg = read_json(path)
     root = Path(path).resolve().parent
-    for field in ("data_dir", "reports_dir"):
+    cfg.setdefault("provider", "demo")
+    for field, default in (("data_dir", "data"), ("reports_dir", "reports")):
+        cfg.setdefault(field, default)
         cfg[field] = str((root / cfg[field]).resolve())
-    ref = cfg["tushare"]["reference_file"]
-    cfg["tushare"]["reference_file"] = str((root / ref).resolve())
-    for field in ("a_threshold", "b_threshold"):
-        if not number(cfg[field]) or not 0 <= cfg[field] <= 100:
-            raise DataError(field + " 必须在 0—100 之间")
-    for field in ("min_confidence", "min_market_coverage"):
-        if not number(cfg[field]) or not 0 < cfg[field] <= 1:
-            raise DataError(field + " 必须在 (0, 1] 之间")
+    tushare = cfg.setdefault('tushare', {})
+    if tushare.get('reference_file'):
+        tushare['reference_file'] = str((root / tushare['reference_file']).resolve())
+    anomaly = cfg.setdefault('anomaly', {})
+    for key, value in {'rules_version':'2026-07-06', 'mainboard_only':True, 'near_trigger_price_pct':2.,
+                       'index_scenarios':[-1.,0.,1.], 'push_all_triggered':True, 'push_near_trigger':True}.items():
+        anomaly.setdefault(key, value)
+    if anomaly['rules_version'] != '2026-07-06' or anomaly['push_all_triggered'] is not True:
+        raise DataError('仅支持 2026-07-06 规则；已触发证券不可关闭推送')
+    if (not number(anomaly['near_trigger_price_pct']) or anomaly['near_trigger_price_pct'] < 0 or
+            not isinstance(anomaly['index_scenarios'], list) or
+            any(not number(s) or s <= -100 for s in anomaly['index_scenarios'])):
+        raise DataError('异动预警距离或指数情景无效')
+    rqsdk = cfg.setdefault('rqsdk', {})
+    for key,value in {'username_env':'RQDATAC_USERNAME','password_env':'RQDATAC_PASSWORD','uri_env':'RQDATAC_URI',
+                      'license_env':'RQDATAC_LICENSE','history_days':45,'timeout':20}.items():
+        rqsdk.setdefault(key,value)
+    cfg.setdefault('poll_seconds', 1)
+    cfg.setdefault('max_quote_age_seconds', 60)
+    cfg.setdefault('min_market_coverage', .9)
+    cfg.setdefault('follow_success_pct', 3.)
+    cfg.setdefault('email', {'enabled':False,'port':465,'ssl':True})
+    if not number(cfg['min_market_coverage']) or not 0 < cfg['min_market_coverage'] <= 1:
+        raise DataError('min_market_coverage 必须在 (0, 1] 之间')
     if not number(cfg["poll_seconds"]) or cfg["poll_seconds"] < 1:
         raise DataError("轮询间隔不得小于1秒；使用独立后台采集与全局限速")
     cfg.setdefault("score_seconds", 5)

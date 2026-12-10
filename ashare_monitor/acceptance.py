@@ -40,6 +40,15 @@ def opening_acceptance(store, cfg, day):
         'valid_frozen_report':bool(report) and report.get('status')=='ok',
         'preview_by_093510':bool(frozen.get('preview_completed_at')) and cutoff<=stamp(frozen['preview_completed_at'])<=at(day,'09:35:10'),
     }
+    if report and report.get('rules_version'):
+        from .anomaly import BENCHMARK_BY_EXCHANGE
+        for obsolete in ('same_window_coverage','minute_0933_coverage','complete_concept_catalogue','preview_by_093510'):
+            checks.pop(obsolete)
+        checks['statutory_benchmarks'] = all((report.get('benchmarks',{}).get(code,{}).get('price') or 0) > 0
+                                            for code in BENCHMARK_BY_EXCHANGE.values())
+        checks['daily_history_coverage'] = report.get('history_incomplete_stocks',0) == 0
+        checks['preview_by_0936'] = bool(frozen.get('preview_completed_at')) and cutoff <= stamp(
+            frozen['preview_completed_at']) <= at(day,'09:36:00')
     checked=now()
     return {'day':day,'checked_at':iso(checked),'status':'pending' if checked<cutoff else 'passed' if all(checks.values()) else 'not_passed',
         'checks':checks,'scan_count':len(times),'median_receive_interval_seconds':median(intervals) if intervals else None,

@@ -28,10 +28,10 @@ def history_statistics(store):
             key=(item['engine'],item['code'])
             if key in seen:continue
             seen.add(key)
-            groups[(item['engine'],item['score_band'],item['environment'])].append(item)
+            groups[(item['engine'],item.get('band', item.get('score_band', '未分类')),item['environment'])].append(item)
     summary=[]
     for (engine,band,environment),items in sorted(groups.items()):
-        summary.append({'engine':engine,'score_band':band,'environment':environment,'samples':len(items),
+        summary.append({'engine':engine,'band':band,'environment':environment,'samples':len(items),
             'limit_hit_rate':mean(x['hit_limit'] for x in items),
             'follow_success_rate':mean(x['follow_success'] for x in items)})
     return {'mode':'live_forward_records_only','generated_at':iso(now()),'frozen_reports':frozen,
@@ -100,8 +100,14 @@ def evaluate(report, outcomes, cfg):
                 drawdown_upper = max(drawdown_upper,(upper_peak-b["low"])/upper_peak)
                 peak = upper_peak
             highest = max(b["high"] for b in bars)
-            rows.append({"engine": engine, "code": candidate["code"], "score": candidate["score"],
-                         "score_band": "%d-%d" % (min(90,int(candidate["score"]//10)*10), min(100,int(candidate["score"]//10)*10+10)),
+            score = candidate.get('score')
+            if candidate.get('primary_rule'):
+                label = dict(band=candidate['primary_rule'] + ' / ' + candidate['alert_status'],
+                             primary_rule=candidate['primary_rule'], alert_status=candidate['alert_status'])
+            else:
+                band = '%d-%d' % (min(90,int(score//10)*10), min(100,int(score//10)*10+10)) if number(score) else '未分类'
+                label = dict(score=score, score_band=band, band=band)
+            rows.append({"engine": engine, "code": candidate["code"], **label,
                          "environment": report.get("environment","unknown"), "hit_limit": bool(hits),
                          "highest_gain_from_preclose_pct": (highest/preclose-1)*100,
                          "highest_gain_after_signal_pct": (highest/price-1)*100,
@@ -111,10 +117,10 @@ def evaluate(report, outcomes, cfg):
                          "follow_success": (highest/price-1)*100 >= cfg["follow_success_pct"]})
     groups = defaultdict(list)
     for row in rows:
-        groups[(row["engine"],row["score_band"],row["environment"])].append(row)
+        groups[(row["engine"],row["band"],row["environment"])].append(row)
     summary = []
     for (engine, band, environment), items in sorted(groups.items()):
-        summary.append({"engine": engine, "score_band": band, "environment": environment, "samples": len(items),
+        summary.append({"engine": engine, "band": band, "environment": environment, "samples": len(items),
                         "limit_hit_rate": mean(x["hit_limit"] for x in items),
                         "follow_success_rate": mean(x["follow_success"] for x in items),
                         "mean_highest_after_signal_pct": mean(x["highest_gain_after_signal_pct"] for x in items),
@@ -126,4 +132,4 @@ def evaluate(report, outcomes, cfg):
             "notes": ["合成样本结果仅验证程序，不证明策略有效。" if report["mode"]=="demo" else "仅评估已留档的当时可得候选，不能代表总体策略收益。",
                       "涨停命中=发现后价格曾触及当日官方涨停价，不等于收盘封板。",
                       "分钟OHLC的最大回撤、首次触及时间输出上下界，不伪造逐笔精度。",
-                      "补涨成功=发现后最高涨幅达到配置的 %.2f%%；不包含成交可实现性、费用与滑点。" % cfg["follow_success_pct"]]}
+                      "后续涨幅达标=发现后最高涨幅达到配置的 %.2f%%；不包含成交可实现性、费用与滑点。" % cfg["follow_success_pct"]]}

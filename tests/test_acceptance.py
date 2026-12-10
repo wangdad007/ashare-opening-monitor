@@ -99,6 +99,25 @@ class OpeningAcceptance(unittest.TestCase):
                 self.assertEqual(result['status'],'not_passed')
                 self.assertFalse(result['hard_one_second_bound_observed'])
             finally:store.close()
+    def test_statutory_acceptance_no_longer_requires_universe_minute_enrichment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(folder)
+            try:
+                day = '2026-11-27'
+                cutoff = at(day,'09:35:00')
+                snapshot = {'mode':'live','asof':iso(cutoff),'acquisition':{'minute_target_stocks':3051}}
+                sid = store.snapshot(snapshot,'kaipanla',cutoff)
+                r = store.save_report(dict(day=day,provider='kaipanla',mode='live',status='ok',asof=iso(cutoff),
+                    rules_version='2026-07-06',history_incomplete_stocks=0,engines={'A':[],'B':[]},
+                    benchmarks={'000002.SH':{'price':3000},'399107.SZ':{'price':1800}}),'frozen_0935',sid)
+                store.job(day,'frozen_0935',dict(report_id=r['id'],preview_completed_at=iso(at(day,'09:35:45'))))
+                res = opening_acceptance(store,{'provider':'kaipanla','min_market_coverage':.9},day)
+                self.assertTrue(res['checks']['statutory_benchmarks'] and res['checks']['preview_by_0936'])
+                self.assertNotIn('same_window_coverage',res['checks'])
+                self.assertFalse(res['checks']['real_window_records'])
+            finally:
+                store.close()
+
     def test_actual_window_metrics_and_late_scan_exclusion(self):
         cfg=load_config(str(ROOT/'config.json'));cfg['provider']='kaipanla'
         with tempfile.TemporaryDirectory() as folder:

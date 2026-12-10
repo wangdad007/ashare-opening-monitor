@@ -1,120 +1,161 @@
-"""Deterministic, entirely fictional fixtures. Never a real stock recommendation."""
-from copy import deepcopy
-from datetime import timedelta
-from ..common import at, iso, trade_day
+"""Deterministic fictional Main Board cases, never real trade recommendations."""
+from datetime import date, timedelta
+from ..anomaly import calc_limit_up_price, calc_limit_down_price
+from ..common import DataError, at, iso, stamp
+from .base import MarketDataProvider
 
-DEMO_DAY = "2026-11-27"
-PREVIOUS = "2026-11-26"
+DEMO_DAY = '2026-11-27'
+PREVIOUS = '2026-11-26'
 
 
-def demo_snapshot():
-    cutoff = at(DEMO_DAY, "09:35:00")
-    definitions = [
-        ("星桥样本", "MAIN", 6.5, 3.8, "算力基础设施"),
-        ("光联样本", "CHINEXT", 8.1, 3.1, "算力基础设施"),
-        ("精工样本", "MAIN", 2.8, 2.5, "算力基础设施"),
-        ("冷源样本", "STAR", 3.2, 2.3, "算力基础设施"),
-        ("互连样本", "MAIN", 1.9, 2.1, "算力基础设施"),
-        ("封板样本", "MAIN", 10.0, 4.2, "算力基础设施"),
-        ("电驱样本", "BSE", 5.8, 3.2, "机器人执行器"),
-        ("轴承样本", "MAIN", 2.6, 2.6, "机器人执行器"),
-        ("传感样本", "STAR", 2.2, 2.2, "机器人执行器"),
-        ("弱量样本", "MAIN", 1.2, 0.7, "算力基础设施"),
-        ("同业无关样本", "MAIN", 2.4, 2.2, "家用电器"),
-        ("ST排除样本", "MAIN", 5.0, 4.0, "算力基础设施"),
-        ("新股排除样本", "CHINEXT", 9.0, 3.0, "算力基础设施"),
-        ("停牌排除样本", "MAIN", 0.0, 0.0, "机器人执行器"),
-        ("回落排除样本", "MAIN", 3.5, 3.0, "机器人执行器"),
-        ("普通样本", "MAIN", -0.6, 0.8, "家用电器"),
-    ]
+def _dates(end, count):
+    current = date.fromisoformat(end)
+    result = []
+    while len(result) < count:
+        if current.weekday() < 5:
+            result.append(current.isoformat())
+        current -= timedelta(days=1)
+    return result[::-1]
+
+
+def demo_snapshot(day=DEMO_DAY):
+    sessions = _dates(day, 46)
+    if sessions[-1] != day:
+        raise DataError('合成日历仅支持工作日')
+    previous = sessions[-2]
+    days = sessions[-36:-1]
+    cutoff = at(day, '09:35:00')
+    stamp_text = iso(cutoff)
     stocks = []
-    days = ["2026-11-12", "2026-11-13", "2026-11-16", "2026-11-17", "2026-11-18",
-            "2026-11-19", "2026-11-20", "2026-11-23", "2026-11-24", PREVIOUS]
-    for index, (name, market, gain, ratio, concept) in enumerate(definitions):
-        base = 10.0 + index
-        limit = {"MAIN": .1, "CHINEXT": .2, "STAR": .2, "BSE": .3}[market]
-        price = round(base * (1 + gain / 100), 2)
-        bars = []
-        for day, multiplier in ((PREVIOUS, 1.0), (DEMO_DAY, ratio)):
+    cases = [
+        ('十日数值触发', [1.08]*9, 10.5),
+        ('第四次正向', [1.10]*7, 11.),
+        ('正向三缺一', [1.10]*7, 10.88),
+        ('三十日红线', [1.036]*29, 10.5),
+        ('普通正向', [1.10], 11.),
+        ('普通负向', [.90, .90], 9.5),
+        ('换手异动', [], 10.),
+        ('严重清零不影响普通', [1.10], 11.),
+        ('停牌间隔不拼接', [1.10, None, None], 11.),
+        ('正常主板', [], 10.),
+        ('创业板排除', [], 10.), ('科创板排除', [], 10.), ('北交所排除', [], 10.),
+        ('*ST排除', [], 10.), ('IPO第三日排除', [], 10.), ('停牌排除', [], 10.),
+    ]
+    for i, (name, tail, price) in enumerate(cases):
+        code = f'D{i+1:06d}.MOCK'
+        returns = [1.] * (len(days) - len(tail)) + tail
+        rows = []
+        reference = 10.
+        for j, (d, factor) in enumerate(zip(days, returns)):
+            volume = 190_000 if i == 6 and j < len(days) - 2 else 7_000_000 if i == 6 else 500_000
+            close = round(reference * (factor or 1.), 2)
+            rows.append(dict(date=d, close=close, pre_close=reference, high=close, low=close,
+                volume=volume if factor else 0, amount=volume*close, suspended=factor is None,
+                free_float_shares=100_000_000, available_at=iso(at(d, '16:00:00'))))
+            reference = close
+        # Use today's normalized ex-rights reference for visually comparable alerts.
+        volume = 7_001_000 if i == 6 else 1_900_000
+        minutes = []
+        for d, end_price, v in ((previous, rows[-1]['close'], 500_000), (day, price, volume)):
             for minute in range(5):
-                start = at(day, "09:30:00") + timedelta(minutes=minute)
-                fraction = (minute + 1) / 5
-                change = gain * fraction if day == DEMO_DAY else .15 * fraction
-                close = round(base * (1 + change / 100), 2)
-                high = round(close * 1.001, 2)
-                if index == 14 and day == DEMO_DAY and minute == 1:
-                    high = round(base * 1.09, 2)
-                volume = round(180000 * multiplier * (1 + minute * .12))
-                bars.append({"start": iso(start), "end": iso(start + timedelta(minutes=1)),
-                             "open": base if minute == 0 else close - .02, "close": close,
-                             "high": high, "low": min(base, close, base if minute == 0 else close - .02), "volume": volume,
-                             "amount": volume * close, "available_at": iso(start + timedelta(minutes=1))})
-        current = [b for b in bars if b["start"][:10] == DEMO_DAY]
-        stocks.append({
-            "code": "D%06d.MOCK" % (index + 1), "name": name, "market": market,
-            "industry": "演示电子设备", "eastmoney_concepts": [concept], "ths_concepts": [concept],
-            "chains": ["演示服务器链" if index < 6 else "演示机械链"],
-            "listing_date": "2026-11-25" if index == 12 else "2018-01-01",
-            "st": index == 11, "suspended": index == 13, "delisted": False,
-            "special_rules": False, "metadata_available_at": "2026-11-11T18:00:00+08:00",
-            "quote": {"price": price, "pre_close": base, "open": base,
-                      "upper_limit": round(base * (1 + limit), 2),
-                      "high": max(b["high"] for b in current),
-                      "volume": sum(b["volume"] for b in current), "amount": sum(b["amount"] for b in current),
-                      "turnover_pct": 1.2 + index * .03, "timestamp": iso(cutoff), "available_at": iso(cutoff)},
-            "minutes": bars,
-            "daily": [{"date": d, "volume": 6000000 + j * 1500000, "amount": (6000000+j*1500000)*base,
-                       "close": base * .98, "high": base * 1.015, "available_at": iso(at(d, "18:00:00"))}
-                      for j, d in enumerate(days)],
-            "fundamentals": {"total_mv": 8000000000 + index * 100000000,
-                             "circulating_mv": 3000000000 + index * 100000000,
-                             "free_float_shares": 100000000,
-                             "shareholder_count": 18000, "shareholder_change_pct": -8,
-                             "top10_float_ratio": 0.48, "report_period": "2026-09-30",
-                             "published_at": "2026-10-28T18:00:00+08:00", "source": "虚构演示财务数据"},
-            "fund_flow": {"net_inflow": 12000000 * max(ratio - 1, -.3), "kind": "vendor_estimate",
-                          "source": "虚构演示估算，非交易所真实资金流", "timestamp": iso(cutoff), "available_at": iso(cutoff)},
-            "catalysts": [{"title": "演示催化信息（虚构，不是真实公告）", "source": "合成测试数据",
-                           "url": "https://example.invalid/demo-only", "strength": .8,
-                           "published_at": "2026-11-27T08:30:00+08:00", "available_at": "2026-11-27T08:30:00+08:00"}],
-            "events": [{"type": "演示持续拉升", "source": "合成测试数据", "available_at": iso(cutoff)}]
-        })
-    return {"schema_version": 1, "mode": "demo", "asof": iso(cutoff),
-            "source": "完全虚构的确定性样本；非实时行情；不对应真实证券",
-            "environment": "synthetic_test", "market_coverage": {"expected": len(stocks), "received": len(stocks)},
-            "calendar": [{"date": DEMO_DAY, "is_open": True, "previous": PREVIOUS}],
-            "stocks": stocks,
-            "relationships": [{"a": stocks[0]["code"], "b": stocks[3]["code"], "kind": "supply_chain",
-                               "weight": .95, "description": "虚构的服务器液冷上下游关系",
-                               "source": "合成测试关系，不代表真实业务", "published_at": "2026-11-01T00:00:00+08:00"}]}
+                b = at(d, '09:30:00') + timedelta(minutes=minute)
+                e = b + timedelta(minutes=1)
+                minutes.append(dict(start=iso(b), end=iso(e), open=end_price, close=end_price, high=end_price,
+                                    low=end_price, volume=v//5, amount=v//5*end_price, available_at=iso(e)))
+        stock = dict(code=code, name=name, market={10:'CHINEXT',11:'STAR',12:'BSE'}.get(i, 'MAIN'),
+                     exchange='SZ' if i % 2 else 'SH', listing_date=sessions[-3] if i == 14 else '2018-01-01',
+                     st=i==13, no_limit=i==14, suspended=i==15, delisted=False, special_rules=False,
+                     industry='演示电子设备', concepts=['模拟算力'], eastmoney_concepts=['模拟算力'], ths_concepts=[], chains=['演示产业链'],
+                     fundamentals=dict(total_mv=1e9, published_at=iso(at(previous,'16:00:00')),source='合成财务'),
+                     fund_flow=dict(net_inflow=1000,kind='vendor_estimate',source='合成资金',timestamp=stamp_text,available_at=stamp_text),
+                     catalysts=[dict(title='演示催化',source='合成新闻',url='https://example.invalid/demo',strength=.8,
+                                     published_at=iso(at(day,'08:00:00')),available_at=iso(at(day,'08:00:00')))],
+                     metadata_available_at=iso(at(previous, '18:00:00')), free_float_shares=100_000_000,
+                     daily=rows, minutes=minutes, quote=dict(price=price, pre_close=10., upper_limit=11., lower_limit=9.,
+                         high=price, volume=volume, amount=volume*price, timestamp=stamp_text, available_at=stamp_text))
+        if i == 7:
+            stock['anomaly_state'] = dict(code=code, sev_reset_day=day)
+        stocks.append(stock)
+    # S1 warning fixture uses an authoritative 3/4 anchor and today's valid A1 start.
+    prior = [(days[-8], days[-9]), (days[-6], days[-7]), (days[-3], days[-4])]
+    for i in (1, 2):
+        stocks[i]['anomaly_state'] = dict(code=stocks[i]['code'], a1_plus_days=prior,
+            ord_reset_day=days[-2] if i == 1 else days[-1],
+            sev_reset_day=day if i == 2 else '')
+    indexes = {code: dict(pre_close=1000., price=1000., timestamp=stamp_text, available_at=stamp_text,
+        daily=[dict(date=d, close=1000., pre_close=1000.) for d in days]) for code in ('000002.SH','399107.SZ')}
+    return dict(schema_version=1, day=day, mode='demo', asof=stamp_text, indexes=indexes, trading_dates=sessions,
+        source='完全虚构的确定性样本；非实时行情；不对应真实证券', environment='synthetic_test',
+        market_coverage={'expected': len(stocks)}, calendar=[dict(date=day, is_open=True, previous=previous)], stocks=stocks)
 
 
 def demo_outcomes(snapshot):
-    day = snapshot["asof"][:10]
+    day = snapshot['asof'][:10]
     rows = []
-    for index, stock in enumerate(snapshot["stocks"]):
-        quote = stock["quote"]
-        price = quote["price"]
-        bars = []
-        for n in range(3):
-            start = at(day, ["09:36:00", "10:00:00", "14:59:00"][n])
-            high = quote["upper_limit"] if index in (0, 1, 5) and n >= 1 else min(quote["upper_limit"] - .01, price * (1.01 + .015*n))
-            bars.append({"start": iso(start), "end": iso(start + timedelta(minutes=1)),
-                         "open": price, "high": round(high, 2), "low": round(price * (.99 - n * .003), 2), "close": round(price * 1.01, 2)})
-        rows.append({"code": stock["code"], "day": day, "complete_session": True,
-                     "end": iso(at(day, "15:00:00")), "bars": bars})
-    return {"mode": "demo", "source": "虚构的稀疏结果路径，仅验证评估代码；不是历史回测", "stocks": rows}
+    for stock in snapshot['stocks']:
+        q = stock['quote']
+        price = q['price']
+        b = at(day, '14:59:00')
+        e = at(day, '15:00:00')
+        high = min(q['upper_limit'], round(price * 1.02, 2))
+        rows.append(dict(code=stock['code'], day=day, complete_session=True, end=iso(e),
+            bars=[dict(start=iso(b), end=iso(e), open=price, high=high, low=round(price*.99,2), close=price)]))
+    return dict(mode='demo', source='虚构的稀疏结果路径；不是历史回测', stocks=rows)
 
 
-class DemoProvider:
-    name = "demo"
+class DemoProvider(MarketDataProvider):
+    name = 'demo'
+
     def __init__(self, cfg, store):
         pass
+
     def calendar(self, day):
-        return trade_day(demo_snapshot()["calendar"], day)
+        d = date.fromisoformat(day)
+        days = _dates(day, 2)
+        return dict(date=day, is_open=d.weekday() < 5, previous=days[-2] if days[-1] == day else days[-1])
+
+    def trading_dates(self, start_day, end_day):
+        return [d for d in _dates(end_day, (date.fromisoformat(end_day) - date.fromisoformat(start_day)).days + 1) if d >= start_day]
+
     def prepare(self, day):
-        return {"status": "demo", "warning": "仅合成测试；没有下载实际行情"}
+        return demo_snapshot(day)
+
     def snapshot(self, asof=None):
-        return deepcopy(demo_snapshot())
+        if asof is None:
+            return demo_snapshot()
+        cutoff = stamp(asof)
+        payload = demo_snapshot(cutoff.date().isoformat())
+        payload['asof'] = iso(cutoff)
+        for q in [*payload['indexes'].values(), *(s['quote'] for s in payload['stocks'])]:
+            q.update(timestamp=iso(cutoff), available_at=iso(cutoff))
+        for s in payload['stocks']:
+            completed = [b for b in s['minutes'] if b['start'][:10] == payload['day'] and stamp(b['end']) <= cutoff]
+            q = s['quote']; q['volume'] = sum(b['volume'] for b in completed)
+            q['amount'] = sum(b['amount'] for b in completed)
+            if not completed:
+                q['price'] = q['high'] = q['pre_close']
+        return payload
+
+    def enrich_candidates(self, day, codes, asof):
+        return {s['code']: dict(minutes=[b for b in s['minutes'] if stamp(b['end']) <= asof], industry=s['industry'],
+                                concepts=s['concepts'], chains=s['chains']) for s in demo_snapshot(day)['stocks'] if s['code'] in codes}
+
     def probe(self):
-        return {"mode": "demo", "status": "synthetic_only", "live_verified": False}
+        return dict(mode='demo', status='synthetic_only', live_verified=False)
+
+
+def benchmark_latency(size=3051, repeats=5):
+    from statistics import median
+    from time import perf_counter
+    from ..anomaly import precompute_market_anchors, evaluate_intraday_batch
+    payload = demo_snapshot()
+    template = payload['stocks'][9]
+    # Full history per synthetic symbol; official state is already known at this stage.
+    payload['stocks'] = [dict(template, code=f'D{i+1:06d}.MOCK', anomaly_state={}) for i in range(size)]
+    t = perf_counter()
+    anchors = precompute_market_anchors(payload)
+    precompute_ms = (perf_counter() - t) * 1000
+    quotes = {s['code']: s['quote'] for s in payload['stocks']}
+    batch = [evaluate_intraday_batch(anchors, quotes, payload['indexes'])['compute_ms'] for _ in range(repeats)]
+    return dict(stocks=size, precompute_ms=precompute_ms, intraday_ms=batch, median_intraday_ms=median(batch),
+                max_intraday_ms=max(batch), target_intraday_ms=50, case='35日完整历史，平静盘，公告状态已知；不含行情网络/持久化')

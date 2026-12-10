@@ -146,7 +146,8 @@ class LiveIntegration(unittest.TestCase):
         self.provider.prepared={'day':DEMO_DAY,'stocks':[self.snap['stocks'][0]],'calendar':self.snap['calendar'],'relationships':[]}
         scan={'quotes':{},'matched':0,'blank_rows':1,'missing':[self.snap['stocks'][0]['code']],'elapsed_seconds':.1}
         with patch.object(self.provider,'scan',return_value=scan),patch('ashare_monitor.providers.kaipanla.now',return_value=self.cutoff):
-            result=self.provider.snapshot(self.cutoff)
+            with patch.object(self.provider,'_benchmarks',return_value={}):
+                result=self.provider.snapshot(self.cutoff)
         self.assertFalse(result['stocks'][0]['quote'])
         self.assertEqual(result['acquisition']['fresh_timestamped_quotes'],0)
     def test_microsecond_late_arrival_cannot_enter_frozen_snapshot(self):
@@ -183,7 +184,7 @@ class OptionalFieldIsolation(unittest.TestCase):
             finally:provider.close();store.close()
 
 class CoverageReporting(unittest.TestCase):
-    def test_partial_minutes_cannot_be_reported_as_market_empty(self):
+    def test_missing_minutes_do_not_gate_statutory_triggers(self):
         from ashare_monitor.mail import render
         snap=demo_snapshot();snap['mode']='live'
         for i,s in enumerate(snap['stocks']):
@@ -192,10 +193,9 @@ class CoverageReporting(unittest.TestCase):
         snap['acquisition']={'complete_same_window_stocks':0,'minute_target_stocks':16}
         cfg=load_config(str(ROOT/'config.json'))
         report=run_engines(snap,at(DEMO_DAY,'09:35:00'),cfg)
-        self.assertEqual(report['status'],'partial')
-        html=render(report,'A')[2]
-        self.assertIn('不能形成全市场无候选结论',html)
-        self.assertNotIn('<h2>本日没有符合阈值的有效候选</h2>',html)
+        self.assertTrue(report['engines']['A'])
+        self.assertIn('压制价',render(report,'A')[2])
+        self.assertIsNone(report['engines']['A'][0]['features']['volume_ratio_0933'])
 
     def test_evaluation_accepts_real_high_low_close_without_fabricated_open(self):
         from ashare_monitor.evaluation import evaluate
@@ -253,7 +253,7 @@ class AdditionalSafetyChecks(unittest.TestCase):
             s['classification']={'source':'ranked','available_at':'2026-11-27T09:00:00+08:00','membership_scope':'ranked_returned_sample'}
         r=run_engines(snap,at(DEMO_DAY,'09:35:00'),cfg)
         self.assertFalse(r['sectors'])
-        self.assertFalse(r['engines']['B'])
+        self.assertTrue(r['engines']['B'])
     def test_storage_normalizes_utc_received_time(self):
         from datetime import timezone
         with tempfile.TemporaryDirectory() as path:
@@ -263,11 +263,13 @@ class AdditionalSafetyChecks(unittest.TestCase):
                 sid=store.snapshot(snap,'demo',cutoff.astimezone(timezone.utc))
                 self.assertEqual(store.latest_snapshot(DEMO_DAY,'demo',cutoff)[0],sid)
             finally:store.close()
-    def test_daily_history_missing_exact_ipo_date_needs_real_old_trade(self):
-        cfg=load_config(str(ROOT/'config.json'));snap=demo_snapshot();s=snap['stocks'][0]
-        s['listing_date']=None;s['first_verified_history_date']='2026-01-01'
-        from ashare_monitor.engine import eligible
-        self.assertEqual(eligible(s,at(DEMO_DAY,'09:35:00'),cfg,demo=True),'上市日期缺失')
+    def test_observed_history_bound_does_not_extend_ipo_exclusion_to_sixty_days(self):
+        from ashare_monitor.anomaly import check_stock_eligibility, build_calendar_rank
+        snap = demo_snapshot()
+        stock = snap['stocks'][0]
+        stock['listing_date'] = None
+        stock['first_verified_history_date'] = snap['trading_dates'][-6]
+        self.assertIsNone(check_stock_eligibility(stock,DEMO_DAY,build_calendar_rank(snap['trading_dates']),demo=True))
     def test_frozen_quote_payload_never_uses_unstamped_fast_price(self):
         cfg=load_config(str(ROOT/'config.json'))
         with tempfile.TemporaryDirectory() as folder:
@@ -276,7 +278,7 @@ class AdditionalSafetyChecks(unittest.TestCase):
                 s=demo_snapshot()['stocks'][0]
                 p.prepared={'day':DEMO_DAY,'stocks':[s],'calendar':demo_snapshot()['calendar'],'relationships':[]}
                 fast={'quotes':{s['code']:{'price':99,'gain_pct':900}},'matched':1,'blank_rows':0,'missing':[],'elapsed_seconds':.1}
-                with patch.object(p,'scan',return_value=fast),patch('ashare_monitor.providers.kaipanla.now',return_value=at(DEMO_DAY,'09:35:00')):
+                with patch.object(p,'scan',return_value=fast),patch.object(p,'_benchmarks',return_value={}),patch('ashare_monitor.providers.kaipanla.now',return_value=at(DEMO_DAY,'09:35:00')):
                     snap=p.snapshot(at(DEMO_DAY,'09:35:00'))
                 self.assertEqual(snap['stocks'][0]['quote'],{})
             finally:p.close();store.close()
@@ -294,7 +296,7 @@ class QueueAndCoverageTests(unittest.TestCase):
                 self.assertFalse(p.quotes);self.assertFalse(p.details);self.assertFalse(p.futures)
                 self.assertTrue(f.cancelled())
             finally:p.close();store.close()
-    def test_warm_cache_with_daily_but_missing_window_not_skipped(self):
+    def test_warm_cache_does_not_fetch_minutes_for_entire_main_board(self):
         cfg=load_config(str(ROOT/'config.json'))
         with tempfile.TemporaryDirectory() as folder:
             store=Store(folder);p=KaipanlaProvider(cfg,store)
@@ -305,9 +307,9 @@ class QueueAndCoverageTests(unittest.TestCase):
                 result={'minutes':[], 'daily':stock['daily']}
                 with patch.object(p,'prepare'),patch.object(p,'_fetch_detail',return_value=result) as fetch:
                     report=p.warm_history(DEMO_DAY,limit=1)
-                fetch.assert_called_once()
-                self.assertEqual(report['complete_history'],0)
-                self.assertFalse(report['all_market_history_complete'])
+                fetch.assert_not_called()
+                self.assertEqual(report['complete_history'],1)
+                self.assertTrue(report['all_market_history_complete'])
             finally:p.close();store.close()
     def test_detail_jobs_do_not_use_quote_worker_pool(self):
         cfg=load_config(str(ROOT/'config.json'))

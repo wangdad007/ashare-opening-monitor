@@ -1,0 +1,2 @@
+# Optional RiceQuant RQData client for the RQSDK provider and Docker image.
+rqdatac==3.8.3

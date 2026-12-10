@@ -108,12 +108,6 @@ class TencentOHLC(unittest.TestCase):
 
 
 class CoverageAndCaches(unittest.TestCase):
-    def test_shareholding_buckets_cannot_establish_business_relation(self):
-        from ashare_monitor.engine import concept_tags
-        cfg=load_config(str(ROOT/'config.json'))
-        stock={'sina_concepts':['QFII重仓','本月解禁','含H股','机器人概念']}
-        self.assertEqual(concept_tags(stock,at(DEMO_DAY,'09:35:00'),cfg),{'机器人概念'})
-
     def test_sina_tags_used_and_shown(self):
         from ashare_monitor.mail import render
         snap=demo_snapshot();cfg=load_config(str(ROOT/'config.json'))
@@ -121,15 +115,15 @@ class CoverageAndCaches(unittest.TestCase):
             s['sina_concepts']=s.pop('eastmoney_concepts');s['ths_concepts']=[]
         result=run_engines(snap,at(DEMO_DAY,'09:35:00'),cfg)
         self.assertTrue(result['engines']['B'])
-        self.assertIn('新浪概念',render(result,'B')[2])
-    def test_incomplete_quote_denominator_blocks_breadth(self):
+        self.assertIn('模拟算力',render(result,'B')[2])
+    def test_missing_concept_breadth_does_not_gate_ordinary_anomaly(self):
         snap=demo_snapshot();cfg=load_config(str(ROOT/'config.json'))
         for s in snap['stocks']:
             s['classification']={'available_at':'2026-11-26T18:00:00+08:00','source':'offline-test',
                 'sector_member_counts':{tag:1000 for tag in s['eastmoney_concepts']+s['ths_concepts']}}
         result=run_engines(snap,at(DEMO_DAY,'09:35:00'),cfg)
         self.assertFalse(result['sectors'])
-        self.assertFalse(result['engines']['B'])
+        self.assertTrue(result['engines']['B'])
     def test_previous_day_cache_carried_but_future_history_never_loaded(self):
         cfg=load_config(str(ROOT/'config.json'))
         with tempfile.TemporaryDirectory() as folder:
@@ -155,12 +149,12 @@ class CoverageAndCaches(unittest.TestCase):
                 p.prepared={'day':DEMO_DAY,'stocks':[stock],'calendar':snap['calendar']}
                 with patch.object(p,'prepare'),patch.object(p,'_fetch_detail',return_value={'minutes':[],'daily':[]}) as fetch:
                     report=p.warm_history(DEMO_DAY,limit=1)
-                self.assertEqual(fetch.call_args.args,(stock['code'],DEMO_DAY,True,True,False))
+                self.assertEqual(fetch.call_args.args,(stock['code'],DEMO_DAY,True,False,False))
                 self.assertEqual(report['partial'],1)
                 self.assertFalse(report['all_market_history_complete'])
                 self.assertEqual(report['not_attempted'],0)
             finally:p.close();store.close()
-    def test_detail_rotation_reserves_slot_outside_focus(self):
+    def test_mainboard_poll_does_not_schedule_full_universe_minute_detail(self):
         from concurrent.futures import Future
         cfg=load_config(str(ROOT/'config.json'))
         with tempfile.TemporaryDirectory() as folder:
@@ -173,8 +167,8 @@ class CoverageAndCaches(unittest.TestCase):
                 with patch('ashare_monitor.providers.kaipanla.time.monotonic',return_value=.01),patch.object(p.quote_pool,'submit',side_effect=lambda *a:Future()),patch.object(p.pool,'submit',side_effect=lambda *a:Future()):
                     p._schedule(scan)
                 selected=[key for kind,key in p.futures.values() if kind=='detail']
-                self.assertEqual(len(selected),4)
-                self.assertEqual(selected[-1],codes[0])
+                self.assertEqual(selected,[])
+                self.assertTrue(any(kind=='quotes' for kind,_ in p.futures.values()))
             finally:p.close();store.close()
 
     def test_complete_board_cache_can_resume_without_network(self):
@@ -185,7 +179,8 @@ class CoverageAndCaches(unittest.TestCase):
                 p.prepared={'day':'2026-12-01','stocks':[{'code':'600000.SH'}]}
                 store.cache_set('sina:boards:2026-12-01',[{'node':'gn_test','name':'测试'}])
                 store.cache_set('sina:members:2026-12-01:gn_test',{'codes':['600000.SH'],'expected_count':1,'complete':True})
-                with patch('ashare_monitor.providers.kaipanla.sina_members') as fetch:
+                with patch('ashare_monitor.providers.kaipanla.sina_members') as fetch, \
+                     patch('ashare_monitor.providers.kaipanla.now',return_value=at('2026-12-01','09:00:00')):
                     result=p._prepare_sina_topics('2026-12-01')
                 fetch.assert_not_called()
                 self.assertFalse(result['partial'])

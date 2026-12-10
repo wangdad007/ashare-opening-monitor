@@ -8,12 +8,13 @@ import sys
 from statistics import median
 from pathlib import Path
 from .common import DataError, canonical, iso, load_config, load_env, now, read_json, stamp, write_json
-from .engine import run_engines
+from .engine import enrich_report, run_engines
+from .anomaly import RULES_VERSION
 from .evaluation import evaluate
-from .mail import approve, preview, send, settings
+from .mail import approve, preview, send, send_test_mail, settings
 from .providers import create
 from .providers.public_sources import exchange_calendar
-from .providers.demo import demo_outcomes, demo_snapshot
+from .providers.demo import DEMO_DAY, benchmark_latency, demo_outcomes, demo_snapshot
 from .storage import Store
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,9 +28,20 @@ def parser():
     p = argparse.ArgumentParser(description="A股开盘异动双引擎监控（不执行交易）")
     p.add_argument("--config", default=str(ROOT / "config.json"))
     p.add_argument("--env-file", help="只解析 KEY=VALUE，不执行文件中的命令")
-    p.add_argument("--provider", choices=("demo","tushare","gateway","kaipanla"))
+    p.add_argument("--provider", choices=("demo","tushare","gateway","kaipanla","rqsdk"))
     sub = p.add_subparsers(dest="command",required=True)
     sub.add_parser("demo",help="端到端合成演示，生成两封本地邮件及评估样本")
+    brief = sub.add_parser('premarket-brief', help='生成盘前触发价与压制价简报')
+    brief.add_argument('--provider', choices=('demo','tushare','gateway','kaipanla','rqsdk'), default=argparse.SUPPRESS)
+    brief.add_argument('--date')
+    brief.add_argument('--output', help='可选：额外保存至给定 .json 或 .html 文件')
+    sync = sub.add_parser('sync-notices',help='同步沪深交易所公告并校准异动状态')
+    sync.add_argument('--date')
+    sync.add_argument('--start-date')
+    sync.add_argument('--end-date')
+    sync.add_argument('--cache-dir')
+    sync.add_argument('--offline',action='store_true')
+    sub.add_parser('benchmark-latency',help='合成 3,051 股主板批处理基准')
     sub.add_parser("doctor",help="检查配置、凭据是否存在；不显示秘密")
     sub.add_parser("probe",help="核验配置数据源的返回、字段和时效；支持匿名来源")
     prep = sub.add_parser("prepare",help="提前预热股票池、历史日线和昨日分钟")
@@ -45,6 +57,9 @@ def parser():
     approval.add_argument("--confirm",action="store_true")
     delivery = sub.add_parser("send",help="发送已有真实报告；要求此前已确认预览")
     delivery.add_argument("--report-id",required=True)
+    testmail = sub.add_parser("test-mail",help="测试真实 SMTP 连通性与发信（默认仅验登录；加 --send 才外发测试邮件）")
+    testmail.add_argument("--send",action="store_true",help="实际发送测试邮件到 MAIL_TO")
+    testmail.add_argument("--mode",choices=("demo-pair","ping"),default="demo-pair",help="demo-pair 发送两封模拟样本邮件看排版；ping 发送一封连通性验证邮件")
     evaluation = sub.add_parser("evaluate",help="使用后续路径评估冻结候选")
     evaluation.add_argument("--report-id",required=True)
     evaluation.add_argument("--outcomes",required=True)
@@ -74,11 +89,15 @@ def parser():
 def doctor(cfg,store):
     last = store.cache_get("last_preview")
     day=now().date().isoformat()
-    calendar=exchange_calendar(day,cfg.get('kaipanla',{}).get('calendar_file'))
-    expiry_warning=['当前官方日历仅覆盖至%s；下一年度未经官方安排核验前不会猜测开市。'%calendar['calendar_valid_until']]
+    try:
+        calendar=exchange_calendar(day,cfg.get('kaipanla',{}).get('calendar_file'))
+        expiry_warning=['当前官方日历仅覆盖至%s；下一年度未经官方安排核验前不会猜测开市。'%calendar['calendar_valid_until']]
+    except DataError:
+        calendar, expiry_warning = {}, ['当日未在已核验的年历覆盖范围内；不要猜测交易日。']
     return {"python":sys.version.split()[0],"timezone":"Asia/Shanghai","provider":cfg["provider"],
             "data_dir":cfg["data_dir"],"reports_dir":cfg["reports_dir"],
-            "credentials_present":{key:bool(os.getenv(key)) for key in ("TUSHARE_TOKEN","MARKET_GATEWAY_URL","MARKET_GATEWAY_TOKEN","SMTP_HOST","SMTP_USER","SMTP_PASSWORD","MAIL_FROM","MAIL_TO")},
+            "rules_version":RULES_VERSION,"official_notices":store.official_notice_status(),
+            "credentials_present":{key:bool(os.getenv(key)) for key in ("TUSHARE_TOKEN","MARKET_GATEWAY_URL","MARKET_GATEWAY_TOKEN","SMTP_HOST","SMTP_USER","SMTP_PASSWORD","MAIL_FROM","MAIL_TO", "RQDATAC_USERNAME","RQDATAC_PASSWORD","RQDATAC_URI","RQDATAC_LICENSE")},
             "poll_seconds":cfg["poll_seconds"],"score_seconds":cfg.get("score_seconds",5),
             "anonymous_provider_available":True,
             "calendar":{k:v for k,v in calendar.items() if k in ("date","is_open","previous","calendar_valid_until")},
@@ -105,6 +124,42 @@ def main(argv=None):
         command = args.command
         if command == "doctor":
             output(doctor(cfg,store))
+        elif command == 'benchmark-latency':
+            output(benchmark_latency())
+        elif command == 'premarket-brief':
+            from datetime import date
+            from .premarket import make_brief, write_brief
+            day = args.date or (DEMO_DAY if cfg['provider'] == 'demo' else now().date().isoformat())
+            try:
+                day = date.fromisoformat(day).isoformat()
+            except ValueError:
+                raise DataError('日期必须为 YYYY-MM-DD') from None
+            provider = create(cfg,store)
+            _, brief = make_brief(provider,store,cfg,day)
+            js, html = write_brief(brief,cfg['reports_dir'],args.output)
+            output(dict(brief, files={'json':str(js),'html':str(html)}))
+        elif command == 'sync-notices':
+            from datetime import date
+            from .anomaly import build_calendar_rank
+            from .official_notices import sync_notices_to_store
+            if args.date and (args.start_date or args.end_date) or bool(args.start_date) != bool(args.end_date):
+                raise DataError('使用 --date 或完整的 --start-date 与 --end-date')
+            try:
+                start = date.fromisoformat(args.date or args.start_date or now().date().isoformat()).isoformat()
+                end = date.fromisoformat(args.end_date or start).isoformat()
+            except ValueError:
+                raise DataError('日期必须为 YYYY-MM-DD') from None
+            if start > end:
+                raise DataError('起始日期晚于结束日期')
+            days = list(build_calendar_rank(start_day=start,end_day=end,calendar_file=cfg.get('kaipanla',{}).get('calendar_file')))
+            dates = None
+            if cfg.get('kaipanla',{}).get('calendar_file') and days:
+                from datetime import timedelta
+                first = min([start] + [r['day'] for r in store.get_official_notices()])
+                last = max([end] + [r['day'] for r in store.get_official_notices()])
+                dates = list(build_calendar_rank(start_day=first,end_day=(date.fromisoformat(last)+timedelta(days=14)).isoformat(),
+                                                 calendar_file=cfg['kaipanla']['calendar_file']))
+            output(sync_notices_to_store(store,days,args.cache_dir,args.offline,dates))
         elif command == "demo":
             cfg["provider"] = "demo"
             snapshot = demo_snapshot()
@@ -135,7 +190,11 @@ def main(argv=None):
                 write_json(path,result)
                 output(result)
             elif command == "prepare":
-                output(provider.prepare(args.date))
+                data = provider.prepare(args.date)
+                if isinstance(data.get('stocks'),list):
+                    output(dict(status='ready',day=args.date,stocks=len(data['stocks'])))
+                else:
+                    output(data)
             elif command in ("warm-history", "prepare-topics"):
                 if cfg["provider"] != "kaipanla":
                     raise DataError("该命令当前适用于 --provider kaipanla")
@@ -170,10 +229,11 @@ def main(argv=None):
                 write_json(Path(cfg["reports_dir"])/"live-scan.json",result)
                 output(result)
             elif command == "collect-outcomes":
-                if cfg["provider"] != "kaipanla":
-                    raise DataError("collect-outcomes当前适用于kaipanla组合源")
+                collect = getattr(provider, "collect_outcomes", None)
+                if not callable(collect):
+                    raise DataError("当前数据源不支持 collect-outcomes")
                 report=store.get_report(args.report_id)
-                outcomes=provider.collect_outcomes(report)
+                outcomes=collect(report)
                 result=evaluate(report,outcomes,cfg)
                 folder=Path(cfg["reports_dir"])/report['day']/report['id']
                 write_json(folder/'live_outcomes.json',outcomes)
@@ -202,7 +262,9 @@ def main(argv=None):
                 received = now()
                 cutoff = stamp(snapshot["asof"]) if snapshot["mode"]=="demo" else received
                 sid = store.snapshot(snapshot,cfg["provider"],received)
-                report = store.save_report(run_engines(snapshot,cutoff,cfg),"manual",sid)
+                report = run_engines(snapshot,cutoff,cfg,getattr(provider,'anchors',None),store=store)
+                enrich_report(provider,report,cutoff,{s['code']:s for s in snapshot['stocks']})
+                report = store.save_report(report,"manual",sid)
                 folder = preview(report,cfg,store)
                 result = {"report_id":report["id"],"status":report["status"],"preview":str(folder),
                           "A":len(report["engines"]["A"]),"B":len(report["engines"]["B"])}
@@ -210,11 +272,12 @@ def main(argv=None):
                     result["delivery"] = send(report,cfg,store)
                 output(result)
         elif command == "replay":
-            snapshot = read_json(args.file)
+            from .providers.base import normalize_snapshot_schema
+            snapshot = normalize_snapshot_schema(read_json(args.file))
             cutoff = stamp(args.asof)
             cfg["provider"] = "replay:"+snapshot.get("mode","unknown")
             sid = store.snapshot(snapshot,cfg["provider"])
-            report = store.save_report(run_engines(snapshot,cutoff,cfg),"point_in_time_replay",sid)
+            report = store.save_report(run_engines(snapshot,cutoff,cfg,store=store),"point_in_time_replay",sid)
             folder = preview(report,cfg,store)
             output({"report_id":report["id"],"preview":str(folder),"warning":"回放文件的来源、可得时间及成分股历史须由数据提供方担保，不能仅改时间戳构造回测。"})
         elif command == "preview":
@@ -228,6 +291,13 @@ def main(argv=None):
             if report["day"] != now().date().isoformat():
                 raise DataError("拒绝发送非今日的正式研究提醒，避免把过期候选当成当前信号")
             output(send(report,cfg,store))
+        elif command == "test-mail":
+            sample = None
+            if args.send and args.mode == "demo-pair":
+                demo_cfg = dict(cfg, provider="demo")
+                snap = demo_snapshot()
+                sample = run_engines(snap, stamp(snap["asof"]), demo_cfg)
+            output(send_test_mail(cfg, check_only=not args.send, sample_report=sample))
         elif command == "evaluate":
             report = store.get_report(args.report_id)
             result = evaluate(report,read_json(args.outcomes),cfg)
