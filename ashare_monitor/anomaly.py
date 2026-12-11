@@ -70,7 +70,7 @@ def build_calendar_rank(trading_dates=None, calendar=None, start_day=None, end_d
         days = {c['date'] for c in calendar if c.get('is_open')}
         days.update(c['previous'] for c in calendar if c.get('previous'))
     else:
-        from .providers.public_sources import exchange_calendar
+        from .calendar import exchange_calendar
         start, end = map(date.fromisoformat, (start_day, end_day))
         days = set()
         while start <= end:

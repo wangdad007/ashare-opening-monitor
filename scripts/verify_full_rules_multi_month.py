@@ -28,7 +28,7 @@ import numpy as np
 import verify_exchange_anomaly_formula as octv
 from ashare_monitor import anomaly as core
 from ashare_monitor.common import write_json
-from ashare_monitor.providers.public_sources import exchange_calendar
+from ashare_monitor.calendar import exchange_calendar
 from full_rules_market_data import BEGIN, BUNDLE_END, INDEX, dayint, is_main, load_inputs, standard
 
 EFFECTIVE, LAST = 20260706, 20261210

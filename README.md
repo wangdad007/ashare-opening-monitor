@@ -15,9 +15,8 @@
 
 上述演示不发送邮件。`sync-notices` 只读导入验算缓存，将公告和重算状态写入运行库；正式使用时应先同步监控日前至少 30 个交易日的公告，之后每日同步。未同步期间由可核验历史行情估算状态。遇到缺少 `s3_reset_day` 的旧台账，有历史官方公告时计算会按 V3.0 自动重放；重新执行 `sync-notices` 可将新结构写回库。`benchmark-latency` 只衡量纯 Python 计算，不含行情网络、序列化、SQLite、邮件与网页。
 
-- **RQSDK**：先查看 `config.rqsdk.example.json`。取得授权后，在同一运行环境执行 `.venv/bin/python -m pip install -r requirements-rqsdk.txt`，使用 `RQDATAC_USERNAME` / `RQDATAC_PASSWORD`、`RQDATAC_URI` 或 `RQDATAC_LICENSE`，再以 `--config config.rqsdk.example.json --env-file .env probe` 检查能力。没有 SDK 或凭据不影响演示、公告同步及只读工作台；实盘时效和具体模块权限必须另验。
-- **Gateway / Tushare**：提供真实时戳的 `000002.SH` 与 `399107.SZ` 报价和日线、股票不复权收盘及官方参考前收、交易状态、无限售流通股数。分钟和分类只在候选确定后作为补充。Tushare 分钟标签仍须显式确认。
-- **开盘啦公开组合源**：以腾讯带时戳报价和基准指数、东方财富不复权日线及交易所名录组成沪深主板监测。匿名源不保证完整历史、无限售股本或盘口时效；不得用遗漏数据宣称全市场未触发。历史接入记录见 [接入文档](docs/LIVE_INTEGRATION.md)，其中的旧版评分、覆盖和验收结论不适用于本引擎。
+- **米筐 RQSDK（唯一真实行情源）**：先查看 `config.rqsdk.example.json` / `config.live.json`。取得授权后，在同一运行环境执行 `.venv/bin/python -m pip install -r requirements-rqsdk.txt`，使用 `RQDATAC_USERNAME` / `RQDATAC_PASSWORD`、`RQDATAC_URI` 或 `RQDATAC_LICENSE`，再以 `--config config.live.json --env-file .env probe` 检查能力。没有 SDK 或凭据不影响演示、公告同步及只读工作台；实盘时效和具体模块权限必须另验。
+- **合成演示 `demo`**：离线本地烟测与单测专用，不连接外网、不发邮件。旧版匿名源（开盘啦/新浪/东财）及 Tushare / Gateway 适配器已精简下线。
 
 ## 立即运行
 
@@ -93,9 +92,9 @@ chmod 600 .env
 # 用编辑器填写自己的 API 与 SMTP 凭据，不要提交或发到聊天中。
 ```
 
-支持 `provider=demo/tushare/gateway/kaipanla/rqsdk`。要运行 Tushare，须先取得实时日线、实时分钟、历史分钟及基础数据权限，确认分钟标签 / 集合竞价语义，配置真实板块与业务资料。网关接入见数据契约。
+支持 `provider=rqsdk`（生产）与 `provider=demo`（离线演示）。
 
-**不要直接从演示切到无人值守发信。** 按部署指南依次完成 probe → prepare → 真实交易时段 run → 两封邮件 preview → 用户确认 → 安装后台服务。首次数据预热可能超过一小时，应提前进行。
+**不要直接从演示切到无人值守发信。** 按部署指南依次完成 probe → prepare → 真实交易时段 run → 两封邮件 preview → 用户确认 → 启动后台服务。
 
 ## 云服务器（Docker Compose）
 
@@ -107,14 +106,19 @@ chmod 600 .env
 
 ```text
 ashare_monitor/
-  common.py             配置、时区、日历及数据校验
-  providers/            demo / tushare / gateway / 安全 HTTP 客户端
-  engine.py             点时特征、板块、双评分与筛选
+  common.py             配置、时区及数据校验
+  calendar.py           本地静态法定交易日历兜底
+  providers/            rqsdk（米筐生产源）/ demo（离线合成演示）
+  anomaly.py            V3.0 10cm 异动与严重异动核心计算引擎
+  official_notices.py   上交所/深交所官方公告抓取、对账与状态台账
+  engine.py             点时校验、双引擎编排与候选辅助信息
   storage.py            SQLite 原始快照、候选、缓存、状态
+  acceptance.py         开盘窗口快照留档与覆盖验收
   mail.py               邮件渲染、预览确认、防重发
   templates/email.html  可编辑邮件模板
-  scheduler.py          交易日调度与09:35冻结
-  evaluation.py         冻结后的结果评估
+  scheduler.py          交易日调度、09:35 冻结与 17:30 公告校准
+  evaluation.py         冻结后的收盘路径评估
+  web.py                只读工作台 HTTP 接口
   cli.py                命令行
 config.json             策略阈值及数据源配置（无密钥）
 .env.example            环境变量字段说明（无真实凭据）

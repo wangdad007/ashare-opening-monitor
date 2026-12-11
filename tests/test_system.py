@@ -11,8 +11,6 @@ from ashare_monitor.engine import features, run_engines
 from ashare_monitor.evaluation import evaluate
 from ashare_monitor.mail import approve, approval_fingerprint, preview, render, send, send_test_mail
 from ashare_monitor.providers.demo import DEMO_DAY, PREVIOUS, demo_snapshot, demo_outcomes
-from ashare_monitor.providers.http import JsonClient
-from ashare_monitor.providers.tushare import TushareProvider
 from ashare_monitor.scheduler import freeze
 from ashare_monitor.storage import Store
 
@@ -380,21 +378,6 @@ class MailAndPermissions(Base):
                 send_test_mail(self.cfg,check_only=True)
             self.assertIn("授权码",str(err.exception))
             self.assertNotIn("SUPER_SECRET_SMTP_PASS",str(err.exception))
-    def test_http_requires_https_and_no_credentials_in_url(self):
-        for url in ("http://example.invalid/api","https://user:password@example.invalid/api","https://example.invalid/api?token=x"):
-            with self.assertRaises(DataError):JsonClient().request(url)
-    def test_minute_permission_confirmation_required(self):
-        with patch.dict(os.environ,{"TUSHARE_TOKEN":"TEST_ONLY"},clear=False):
-            provider=TushareProvider(self.cfg,self.store)
-            with self.assertRaises(DataError):provider.check_semantics()
-    def test_tushare_bar_start_end_normalization(self):
-        with patch.dict(os.environ,{"TUSHARE_TOKEN":"TEST_ONLY"},clear=False):
-            provider=TushareProvider(self.cfg,self.store)
-            provider.settings["minute_label"]="end"
-            raw={"trade_time":"2026-11-27 09:33:00","open":10,"close":10.1,"high":10.2,"low":10,"vol":100,"amount":1000}
-            bar=provider.normalize_bar(raw,self.cutoff)
-            self.assertEqual(bar["start"],iso(at(DEMO_DAY,"09:32:00")))
-            self.assertEqual(bar["end"],iso(at(DEMO_DAY,"09:33:00")))
 
 
 class MoreRuntimeChecks(Base):
@@ -417,31 +400,10 @@ class MoreRuntimeChecks(Base):
         sid=self.store.snapshot(self.snapshot,"demo",self.cutoff)
         self.assertEqual(self.store.latest_snapshot(DEMO_DAY,"demo",self.cutoff)[0],sid)
     def test_malformed_snapshot_fails_safely(self):
-        with self.assertRaises(DataError):self.store.snapshot({},"gateway")
-    def test_gateway_real_local_http_and_bearer(self):
-        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
-        from threading import Thread
-        from ashare_monitor.providers.gateway import GatewayProvider
-        requests=[]
-        fixture=self.snapshot
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self,*args):pass
-            def do_POST(self):
-                body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                requests.append((self.path,self.headers.get("Authorization"),body))
-                payload={"calendar":fixture["calendar"]} if self.path.endswith("calendar") else {"ok":True}
-                encoded=json.dumps(payload).encode()
-                self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(encoded)));self.end_headers();self.wfile.write(encoded)
-        server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
-        thread=Thread(target=server.serve_forever,daemon=True);thread.start()
-        try:
-            with patch.dict(os.environ,{"MARKET_GATEWAY_URL":"http://127.0.0.1:%s"%server.server_address[1],"MARKET_GATEWAY_TOKEN":"LOCAL_TEST_TOKEN"},clear=False):
-                provider=GatewayProvider(self.cfg,self.store)
-                self.assertEqual(provider.calendar(DEMO_DAY)["previous"],PREVIOUS)
-                self.assertEqual(requests[0][1],"Bearer LOCAL_TEST_TOKEN")
-                self.assertEqual(requests[0][2],{"date":DEMO_DAY})
-        finally:
-            server.shutdown();server.server_close();thread.join()
+        with self.assertRaises(DataError):self.store.snapshot({},"rqsdk")
+    def test_unsupported_provider_rejected(self):
+        from ashare_monitor.providers import create
+        with self.assertRaises(DataError):create({"provider":"kaipanla"},self.store)
     def test_recipient_newline_rejected(self):
         from ashare_monitor.mail import settings
         with patch.dict(os.environ,{"MAIL_TO":"x@example.invalid\nBcc:other@example.invalid"},clear=False):
@@ -458,7 +420,7 @@ class SchedulerFlow(Base):
             stock["quote"]["available_at"]=iso(current)
             stock["fund_flow"]["timestamp"]=iso(current)
             stock["fund_flow"]["available_at"]=iso(current)
-        self.cfg["provider"]="gateway"
+        self.cfg["provider"]="rqsdk"
         provider=MagicMock()
         provider.calendar.return_value=self.snapshot["calendar"][0]
         provider.snapshot.return_value=self.snapshot
@@ -470,9 +432,14 @@ class SchedulerFlow(Base):
         with patch("ashare_monitor.scheduler.now",side_effect=times),patch("ashare_monitor.scheduler.time.sleep"),patch("ashare_monitor.scheduler.signal.signal"),patch("smtplib.SMTP_SSL") as smtp:
             with self.assertRaises(KeyboardInterrupt):daemon(self.cfg,self.store,provider)
             smtp.assert_not_called()
+        stream=self.store.job(DEMO_DAY,"opening_stream")
+        self.assertIsNotNone(stream)
+        self.assertEqual(stream["provider"],"rqsdk")
+        self.assertEqual(stream["started_at"],iso(current))
         self.assertIsNotNone(self.store.job(DEMO_DAY,"checkpoint_0933"))
         job=self.store.job(DEMO_DAY,"frozen_0935")
         self.assertEqual(job["status"],"ok")
+        self.assertIsNotNone(self.store.job(DEMO_DAY,"opening_acceptance"))
         provider.enrich_candidates.assert_called_once()
         report = self.store.get_report(job["report_id"])
         self.assertEqual(set(provider.enrich_candidates.call_args.args[1]),{r["code"] for items in report["engines"].values() for r in items})

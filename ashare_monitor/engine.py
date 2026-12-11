@@ -244,11 +244,11 @@ def attach_candidate_context(report, stocks, cutoff, enrichment=None):
             classification = stock.get('classification')
             if classification and not known(classification, cutoff):
                 item.update(industry=None, concepts=[], chains=[], eastmoney_concepts=[], ths_concepts=[],
-                            kaipanla_concepts=[], sina_concepts=[])
+                            sina_concepts=[])
                 continue
             item['industry'] = stock.get('industry')
             item['chains'] = stock.get('chains', [])
-            items = {k: stock.get(k, []) for k in ('eastmoney_concepts', 'ths_concepts', 'kaipanla_concepts', 'sina_concepts')}
+            items = {k: stock.get(k, []) for k in ('eastmoney_concepts', 'ths_concepts', 'sina_concepts')}
             item.update(items, concepts=sorted({str(x) for xs in [stock.get('concepts', []), *items.values()] for x in xs}))
     return report
 
@@ -328,6 +328,11 @@ def run_engines(snapshot, cutoff, cfg, precomputed=None, *, store=None, premarke
         warnings.append('行情覆盖不完整；缺失证券不等于未触发。')
     if any(not a.free_float_shares for a in precomputed.stocks.values()):
         warnings.append('部分证券未提供无限售流通股数；A2 换手规则覆盖可能不足。')
+    acq = dict(snapshot.get('acquisition') or {})
+    acq.setdefault('discovery_expected', snapshot['market_coverage']['expected'])
+    acq.setdefault('discovery_matched', len(stocks))
+    acq.setdefault('fresh_timestamped_quotes', len(quotes))
+    acq.setdefault('complete_daily_history_stocks', len(quotes) - history_incomplete)
     report = dict(day=day, previous_trade_day=previous, asof=iso(cutoff), data_asof=snapshot['asof'],
         provider=cfg['provider'], mode=snapshot['mode'], source=snapshot['source'],
         environment=snapshot.get('environment', 'unknown'), status='partial' if failure_count or coverage < 1 or history_incomplete else 'ok',
@@ -339,7 +344,7 @@ def run_engines(snapshot, cutoff, cfg, precomputed=None, *, store=None, premarke
                     for k in BENCHMARK_BY_EXCHANGE.values()},
         observed_pools={'limit_up': [c for c, q in quotes.items() if q['price'] >= precomputed.stocks[c].upper_limit - .005],
                         'broken_limit': [c for c, q in quotes.items() if (q.get('high') or 0) >= precomputed.stocks[c].upper_limit - .005 > q['price']],
-                        'source': '10cm主板有效行情'}, acquisition=snapshot.get('acquisition', {}),
+                        'source': '10cm主板有效行情'}, acquisition=acq,
         config=acfg, disclaimer='仅作量化监测；盘中触发并非正式认定，以收盘价、指数及交易所公告为准。不构成投资建议。')
     return attach_candidate_context(report, stocks, cutoff)
 

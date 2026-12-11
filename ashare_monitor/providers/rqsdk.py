@@ -314,7 +314,15 @@ class RqsdkProvider(MarketDataProvider):
         quotes, received = self._quotes([to_rq_code(s['code']) for s in payload['stocks']] + INDEX_IDS, cutoff, live=True)
         stocks = [dict(s, quote=quotes.get(s['code'], {})) for s in payload['stocks'] if s['code'] in quotes or s['suspended']]
         indexes = {c: dict(quotes.get(c, {}), daily=q['daily']) for c, q in payload['indexes'].items()}
-        return dict(payload, asof=received.isoformat(), stocks=stocks, indexes=indexes)
+        fresh = sum(1 for s in stocks if number((s.get('quote') or {}).get('price')) and (s.get('quote') or {}).get('price', 0) > 0)
+        with_daily = sum(1 for s in stocks if s.get('daily'))
+        acquisition = {
+            'discovery_expected': len(payload['stocks']),
+            'discovery_matched': len(stocks),
+            'fresh_timestamped_quotes': fresh,
+            'complete_daily_history_stocks': with_daily,
+        }
+        return dict(payload, asof=received.isoformat(), stocks=stocks, indexes=indexes, acquisition=acquisition)
 
     def _minutes(self, codes, day, start, end):
         result = {c: [] for c in codes}

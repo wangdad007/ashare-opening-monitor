@@ -72,45 +72,18 @@ def daemon(cfg, store, provider):
             if not calendar or not calendar["is_open"]:
                 time.sleep(5)
                 continue
-            # Cold full-market minute history may take >1 hour; prepare early.
-            if ("09:20:00" <= clock < "09:29:30" or
-                    cfg["provider"] == "kaipanla" and "07:30:00" <= clock < "09:20:00") and not store.job(day, "prepared"):
+            if "09:20:00" <= clock < "09:29:30" and not store.job(day, "prepared"):
                 retry = store.job(day, "prepare_retry") or {}
                 if time.time() >= retry.get("after", 0):
                     try:
                         result = provider.prepare(day)
                         store.job(day, "prepared", {k:v for k,v in result.items() if k in ('status','day','previous') or k=='stocks' and isinstance(v,int)})
-                        LOG.info("当日证券元数据就绪；分钟/日线覆盖另行核验")
+                        LOG.info("当日证券元数据与历史参考就绪")
                     except DataError as exc:
                         LOG.error("预热失败：%s", exc)
                         store.job(day, "prepare_retry", {"after": time.time()+300})
                 time.sleep(5)
                 continue
-            if "07:30:00" <= clock < "09:20:00" and hasattr(provider,"warm_history") and store.job(day,"prepared"):
-                retry=store.job(day,"data_warm_retry") or {}
-                if time.time()>=retry.get("after",0):
-                    try:
-                        # Classifications go first, so a cold full-market history
-                        # download cannot consume their entire preparation window.
-                        topics=store.job(day,'topics_warmed')
-                        topic_retry=store.job(day,'topics_retry') or {}
-                        if (not topics or (topics.get('partial') and clock<'08:00:00')) and time.time()>=topic_retry.get('after',0):
-                            result=provider.prepare_topics(day,stop_before=at(day,"08:00:00"))
-                            store.job(day,"topics_warmed",result)
-                            store.job(day,'topics_retry',{'after':time.time()+300})
-                            LOG.info("概念预热：%s个板块 partial=%s",result.get("completed_boards"),result.get("partial"))
-                            continue
-                        history=store.job(day,'history_warmed')
-                        history_retry=store.job(day,'history_retry') or {}
-                        if (not history or not history.get('all_market_history_complete')) and time.time()>=history_retry.get('after',0):
-                            result=provider.warm_history(day,stop_before=at(day,"09:20:00"))
-                            store.job(day,"history_warmed",result)
-                            store.job(day,'history_retry',{'after':time.time()+300})
-                            LOG.info("历史预热：完整=%s 请求=%s 失败=%s",result.get("complete_history"),result.get("requested"),result.get("failed"))
-                            continue
-                    except DataError as exc:
-                        LOG.error("资料预热未完成：%s",exc)
-                        store.job(day,"data_warm_retry",{"after":time.time()+300})
             if "09:20:00" <= clock < "09:29:50" and anchors is None and store.job(day, 'prepared'):
                 retry = store.job(day,'premarket_retry') or {}
                 if time.time() >= retry.get('after',0):
@@ -125,19 +98,16 @@ def daemon(cfg, store, provider):
             if "09:30:00" <= clock < "09:35:00" and time.monotonic() >= next_poll:
                 started = time.monotonic()
                 try:
-                    if cfg["provider"]=="kaipanla":
-                        if not provider.streaming:
-                            provider.start_stream(day)
-                            store.job(day,'opening_stream',{'stream_id':provider.stream_id,'started_at':iso(now())})
                     payload = provider.snapshot(current)
                     received = now()
-                    # Keep fast discovery raw, but avoid serializing all historic
-                    # minute/daily context once per second. Score snapshots use
-                    # an independent, configurable cadence.
-                    if cfg["provider"]=="kaipanla" and provider.last_scan and not provider.streaming:
-                        store.save_scan(day,provider.last_scan,received)
                     score_due = time.monotonic() >= next_score
                     sid = store.snapshot(payload, cfg["provider"], received) if score_due else None
+                    if not store.job(day, "opening_stream"):
+                        store.job(day, "opening_stream", {
+                            "provider": cfg["provider"],
+                            "started_at": iso(received),
+                            **({"first_snapshot_id": sid} if sid else {}),
+                        })
                     LOG.info("收到行情快照 %s，耗时 %.1fs", sid, time.monotonic()-started)
                     if score_due and received < at(day,"09:35:00"):
                         next_score = time.monotonic()+cfg.get("score_seconds",5)
@@ -155,8 +125,6 @@ def daemon(cfg, store, provider):
                     store.job(day,"last_error",{"at":iso(now()),"error":str(exc)})
                 next_poll = max(started+cfg["poll_seconds"],time.monotonic()+.1)
                 continue
-            if clock>="09:35:00" and cfg["provider"]=="kaipanla" and provider.streaming:
-                provider.stop_stream(wait=True)
             if "09:35:00" <= clock <= "09:37:00" and not store.job(day,"frozen_0935"):
                 report = freeze(store,cfg,day,provider=provider,anchors=anchors,premarket_summary=premarket_summary)
                 clock = now().strftime("%H:%M:%S")
@@ -223,6 +191,7 @@ def daemon(cfg, store, provider):
                             comparison = reconcile_day(store,day,events)
                         store.job(day,'official_reconcile',dict(synced,status='ready',comparison=comparison,
                                   comparison_source='09:35 intraday; differences are not necessarily calculation errors'))
+                        LOG.info('官方公告校准完成 notices=%s states=%s', synced.get('notices'), synced.get('states'))
                     except DataError as exc:
                         LOG.warning('官方公告同步待重试：%s',exc)
                         store.job(day,'official_retry',{'after':time.time()+300})
@@ -231,7 +200,7 @@ def daemon(cfg, store, provider):
                 if not store.job(day,"frozen_0935"):
                     LOG.warning("错过今日开盘窗口，不事后补造9:35候选")
                 store.job(day,"missed_checked",{"at":iso(current)})
-            if clock>='09:35:00' and cfg['provider']=='kaipanla' and not store.job(day,'opening_acceptance'):
+            if clock >= '09:35:00' and (store.job(day, 'frozen_0935') or clock > '09:37:00') and not store.job(day, 'opening_acceptance'):
                 from .acceptance import opening_acceptance
                 from .common import write_json
                 result=opening_acceptance(store,cfg,day)

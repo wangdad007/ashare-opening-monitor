@@ -686,11 +686,11 @@ class HttpTests(DashboardTests):
         today = datetime.now(TZ).date()
         until = (today+timedelta(days=14)).isoformat()
         previous = (today-timedelta(days=1)).isoformat()
-        self.config['kaipanla'] = {'calendar_file': 'local-calendar.json'}
+        self.config['calendar_file'] = 'local-calendar.json'
         config = self.root/'config.live.json'
         config.write_text(json.dumps(self.config))
         (self.root/'local-calendar.json').write_text('{}')
-        flags = {'SMTP_PASSWORD':'SECRET_DO_NOT_EXPOSE','MARKET_GATEWAY_URL':'https://vendor.test/private','RQDATAC_LICENSE':''}
+        flags = {'SMTP_PASSWORD':'SECRET_DO_NOT_EXPOSE','RQDATAC_USERNAME':'rq_user','RQDATAC_LICENSE':''}
         with patch('builtins.open',no_env(original_open)), patch('io.open',no_env(original_io_open)), \
                 patch.dict(os.environ, flags, clear=True), patch('ashare_monitor.web.exchange_calendar',
                     return_value=dict(is_open=False,previous=previous,calendar_valid_until=until)) as cal:
@@ -771,7 +771,7 @@ class HttpTests(DashboardTests):
         env.write_text('{"private_raw_payload":"SECRET_DO_NOT_EXPOSE","status":"ready"}')
         # The configured reports directory can be the runtime root itself.
         config = self.root / 'config.live.json'
-        config.write_text(json.dumps(self.config | dict(reports_dir='.', kaipanla={'calendar_file':'calendar.json'})))
+        config.write_text(json.dumps(self.config | dict(reports_dir='.', calendar_file='calendar.json')))
         for name in ('calendar.json','provider_probe.json','history-coverage-2026-12-01.json',
                      'universe-audit-2026-12-01.json','forward-statistics.json'):
             (self.root/name).symlink_to(env)
@@ -784,6 +784,24 @@ class HttpTests(DashboardTests):
             self.assertFalse(diag[panel]['available'])
         self.assertEqual(app.evaluations()['forward_stats']['stats_source'],'none')
         self.assert_no_raw_data(diag)
+
+    def test_dashboard_derives_opening_stream_and_cadence_from_rqsdk_snapshots(self):
+        day = '2026-12-11'
+        store = Store(self.root / 'data')
+        try:
+            times = [f'{day}T09:30:01+08:00', f'{day}T09:30:16+08:00', f'{day}T09:30:31+08:00']
+            for ts in times:
+                store.snapshot({'mode': 'live', 'asof': ts, 'stocks': []}, 'rqsdk', ts)
+        finally:
+            store.close()
+        data = self.payload(f'/api/dashboard?day={day}')
+        self.assertEqual(data['scan_source'], 'snapshots')
+        self.assertEqual(len(data['scans']), 3)
+        self.assertEqual([s['interval'] for s in data['scans']], [None, 15.0, 15.0])
+        self.assertIn('opening_stream', data['jobs'])
+        self.assertEqual(data['jobs']['opening_stream']['snapshot_count'], 3)
+        self.assertTrue(data['jobs']['opening_stream']['started_at'].startswith(f'{day}T09:30:01'))
+        self.assertIn(day, data['days'])
 
 
 if __name__ == "__main__":

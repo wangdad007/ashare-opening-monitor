@@ -39,11 +39,12 @@ const routes = {
 };
 const phases = {frozen_0935:'09:35 冻结',manual:'手动报告',synthetic_demo:'合成演示',point_in_time_replay:'点时回放'};
 const checks = {
-  real_window_records:'真实开盘窗口有登记记录', discovery_complete:'全市场发现完整',
+  real_window_records:'真实开盘窗口有快照留档', discovery_complete:'全市场主板样本覆盖完整',
   opening_start_observed:'覆盖开盘起点', opening_end_observed:'覆盖开盘窗口终点',
-  no_discovery_gap_above_2_seconds:'采集间隔无超过 2 秒的缺口', timestamped_quote_coverage:'带时戳报价覆盖',
+  snapshot_cadence_within_limit:'快照轮询间隔在阈值内',
+  no_discovery_gap_above_2_seconds:'采集间隔无超过 2 秒的缺口（历史）', timestamped_quote_coverage:'带时戳有效报价覆盖',
   same_window_coverage:'上一交易日同窗分钟覆盖', minute_0933_coverage:'09:33 单分钟覆盖',
-  daily_history_coverage:'历史日线覆盖', complete_concept_catalogue:'概念成分目录完整',
+  daily_history_coverage:'历史日线完整无缺口', complete_concept_catalogue:'概念成分目录完整',
   frozen_input_before_cutoff:'冻结输入早于决策截止时间', valid_frozen_report:'冻结报告数据合格',
   preview_by_093510:'09:35:10 前完成预览（历史）', preview_by_0936:'09:36 前完成预览',
   statutory_benchmarks:'法定沪深 A 股基准齐全'
@@ -76,13 +77,19 @@ function stat(label, value, foot, glyph) {
 }
 function coverageRows() {
   const r = state.data.report, a = r?.acquisition || {}, n = r?.expected_stocks, target = a.minute_target_stocks;
-  return [
-    ['全市场发现',a.discovery_matched ?? r?.received_stocks,a.discovery_expected ?? n,'行情发现，不等于指标齐全'],
-    ['带时戳新鲜报价',a.fresh_timestamped_quotes,n,'按报告截止时间检查'],
-    ['同窗累计分钟',a.complete_same_window_stocks,target,'09:30—09:33，与上一交易日同比'],
-    ['09:33 单分钟',a.complete_minute_0933_stocks,target,'09:33—09:34 完成后可用'],
-    ['历史日线',a.complete_daily_history_stocks,target,'不使用当日未来数据']
+  const dailyComplete = a.complete_daily_history_stocks ?? (r?.eligible_stocks != null && r?.history_incomplete_stocks != null ? r.eligible_stocks - r.history_incomplete_stocks : null);
+  const rows = [
+    ['全市场主板发现',a.discovery_matched ?? r?.received_stocks,a.discovery_expected ?? n,'行情发现，不等于指标齐全'],
+    ['带时戳新鲜报价',a.fresh_timestamped_quotes ?? r?.eligible_stocks,n,'按报告截止时间检查'],
+    ['完整历史日线',dailyComplete,target ?? r?.eligible_stocks ?? n,'不使用当日未来数据']
   ];
+  if (target != null) {
+    rows.splice(2, 0,
+      ['同窗累计分钟',a.complete_same_window_stocks,target,'09:30—09:33，与上一交易日同比'],
+      ['09:33 单分钟',a.complete_minute_0933_stocks,target,'09:33—09:34 完成后可用']
+    );
+  }
+  return rows;
 }
 function coverage() {
   if (!state.data.report) return empty('尚无输入覆盖记录','选取一个有真实报告的日期后，可查看每一类输入的有效覆盖。');
@@ -91,12 +98,19 @@ function coverage() {
     return `<div class="coverage-row" title="${esc(name)}：${number(n)} / ${number(total)}，${esc(note)}"><div class="coverage-label"><span>${esc(name)}</span><strong>${number(n)} <span>/ ${number(total)}</span></strong></div><div class="coverage-track" role="img" aria-label="${esc(name)}覆盖 ${ratio == null ? '未知' : percent(ratio)}"><span class="coverage-fill" style="width:${ratio == null ? 0 : ratio*100}%"></span></div><div class="coverage-foot"><span>${esc(note)}</span><span>${percent(ratio)}</span></div></div>`;
   }).join('')}</div>`;
 }
+function plotScale(values) {
+  const limit = state.data.acceptance?.max_gap_seconds ?? (state.data.scan_source === 'snapshots' ? Math.min(30, state.data.settings?.max_quote_age_seconds || 60) : 2);
+  const max = Math.max(...values.map(s => s.interval));
+  const step = limit >= 10 ? 10 : 2;
+  const top = Math.max(limit + step, Math.ceil(Math.max(max, limit) / step) * step);
+  return {limit, top};
+}
 function receiptPlot() {
   const scans = state.data.scans || [], values = scans.filter(s => s.interval != null);
   if (!values.length) return empty('暂无开盘接收间隔','只绘制所选日期 09:30—09:35 的真实留档，不生成模拟走势。','chart');
   const intervals = values.map(s => s.interval), sorted = [...intervals].sort((a,b)=>a-b);
   const median = (sorted[Math.floor((sorted.length-1)/2)] + sorted[Math.ceil((sorted.length-1)/2)])/2;
-  const max = Math.max(...intervals), top = Math.max(4,Math.ceil(max/2)*2);
+  const max = Math.max(...intervals), {limit, top} = plotScale(values);
   const width = window.innerWidth <= 650 ? 360 : 710, right = width-42, span = width-84;
   const x = s => 42+(new Date(s.at).getTime()-new Date(`${state.data.day}T09:30:00+08:00`).getTime())/300000*span;
   const y = n => 163-n/top*134;
@@ -107,9 +121,9 @@ function receiptPlot() {
     ${ticks.map(n=>`<line class="grid" x1="42" x2="${right}" y1="${y(n)}" y2="${y(n)}"/><text class="axis-text" x="30" y="${y(n)+3}" text-anchor="end">${number(n,top%4?1:0)}</text>`).join('')}
     <text class="axis-text" x="15" y="17">秒</text>
     ${[0,1,2,3,4,5].map(m=>`<text class="axis-text" x="${42+m*span/5}" y="188" text-anchor="${m===0?'start':m===5?'end':'middle'}">09:${30+m}</text>`).join('')}
-    <line class="threshold" x1="42" x2="${right}" y1="${y(2)}" y2="${y(2)}"/><text class="axis-text" x="${right-3}" y="${y(2)-5}" text-anchor="end">2 秒检查线</text>
+    <line class="threshold" x1="42" x2="${right}" y1="${y(limit)}" y2="${y(limit)}"/><text class="axis-text" x="${right-3}" y="${y(limit)-5}" text-anchor="end">${number(limit,0)} 秒检查线</text>
     <path class="data-line" d="${line}"/><g id="plot-cursor" hidden><line class="crosshair" x1="42" x2="42" y1="24" y2="163"/><circle class="point" r="4" cx="42" cy="163"/></g></svg><div class="chart-tooltip" id="plot-tooltip" role="status" hidden></div></div>
-    <div class="chart-footer"><span>后台收到快照的间隔，非行情涨幅<br>2 秒为验收检查线，并非硬性 1 秒承诺</span><button class="button small" data-action="plot-table" aria-expanded="${state.plotTableOpen}" aria-controls="receipt-table">${icon('table')}数据表</button></div>
+    <div class="chart-footer"><span>后台收到快照的间隔，非行情涨幅<br>${number(limit,0)} 秒为快照轮询检查线</span><button class="button small" data-action="plot-table" aria-expanded="${state.plotTableOpen}" aria-controls="receipt-table">${icon('table')}数据表</button></div>
     <div class="chart-table-wrap" id="receipt-table" ${state.plotTableOpen ? '' : 'hidden'}><table><caption>09:30—09:35 原始留档；首条记录无前序间隔。</caption><thead><tr><th scope="col">接收时间</th><th scope="col">与上次间隔</th></tr></thead><tbody>${scans.map(s=>`<tr><td>${time(s.at)}</td><td>${s.interval == null ? '首条记录' : `${number(s.interval,3)} 秒`}</td></tr>`).join('')}</tbody></table></div>`;
 }
 const engineName = k => k === 'A' ? '严重异动预警 (A)' : '普通异常波动 (B)';
@@ -197,6 +211,8 @@ function timeline() {
         const latest = ['A','B'].map(k=>mail.deliveries.find(d=>d.engine===k)).filter(Boolean);
         detail.push(`投递留档 ${number(mail.deliveries.length)} 条${latest.length ? ' · '+latest.map(d=>`${d.engine}: ${d.status || '未记录'}`).join(' · ') : ''}`);
       }
+    } else if (key==='opening_stream' && job && knownNumber(job.snapshot_count)) {
+      detail.push(`快照 ${number(job.snapshot_count)} 次`);
     } else if (key==='evaluated' && job) {
       detail.push(knownNumber(job.rows) ? `已完成 ${number(job.rows)} 条` : job.status==='skipped_failed_signal' ? '数据异常已跳过' : job.status);
     }
@@ -402,7 +418,7 @@ function health() {
   }).join('') : empty('尚无独立开盘验收记录','报告输入状态不等同于开盘验收。此页不会自动启动验收或采集任务。','shield');
   return notice()+`<div class="detail-grid"><section class="panel"><div class="panel-heading"><div><h2>有效输入覆盖</h2><p>报告决策时点 ${r?dateTime(r.asof):'未记录'}</p></div>${r?statusBadge(r):badge('暂无报告')}</div>${coverage()}<div class="panel-note">分钟与历史数据的目标池可能小于全市场发现池；分母分别来自原报告。</div></section><section class="panel"><div class="panel-heading"><div><h2>验收观测摘要</h2><p>仅统计后台验收已登记的生产采集</p></div>${badge(a?(acceptancePassed(a)?'通过':'未通过'):'未验收',a?(acceptancePassed(a)?'good':'warn'):'',a?'shield':'clock')}</div><div class="panel-body"><dl>${settingRow('验收检查时间',dateTime(a?.checked_at))}${settingRow('登记快照数',number(a?.scan_count))}${settingRow('首条接收',time(a?.first_received_at))}${settingRow('最后接收',time(a?.last_received_at))}${settingRow('中位间隔',a?.median_receive_interval_seconds == null?'—':`${number(a.median_receive_interval_seconds,3)} 秒`)}${settingRow('最大间隔',a?.max_receive_interval_seconds == null?'—':`${number(a.max_receive_interval_seconds,3)} 秒`)}</dl></div></section></div>
     <div class="section-heading"><div><h2>开盘验收清单</h2><p>输入完整性、时间边界和预览时效分别检查</p></div></div><section class="panel"><div class="panel-body checks-grid">${checksHtml}</div></section>
-    <div class="section-heading"><div><h2>报告中的数据问题</h2><p>保留来源返回的缺口与错误，不以估算填补</p></div></div><section class="panel">${r?.warnings?.length ? `<div class="panel-body"><ul>${r.warnings.map(w=>`<li>${esc(w)}</li>`).join('')}</ul></div>`:''}${r?.recent_errors?.length ? `<div class="table-wrap"><table><thead><tr><th>时间</th><th>代码 / 字段</th><th>数据问题</th></tr></thead><tbody>${r.recent_errors.map(e=>`<tr><td class="nowrap">${time(e.at)}</td><td>${esc(e.code)}<small>${esc(e.field)}</small></td><td>${esc(e.error)}</td></tr>`).join('')}</tbody></table></div>`:empty('暂无已留档的问题明细','没有错误明细不等于所有输入已通过检查，以覆盖和验收结果为准。','info')}</section><div id="health-diagnostics">${viewLoading('历史覆盖与股票池审计')}</div>`;
+    <div class="section-heading"><div><h2>报告中的数据问题</h2><p>保留来源返回的缺口与错误，不以估算填补</p></div></div><section class="panel">${r?.warnings?.length ? `<div class="panel-body"><ul>${r.warnings.map(w=>`<li>${esc(w)}</li>`).join('')}</ul></div>`:''}${r?.recent_errors?.length ? `<div class="table-wrap"><table><thead><tr><th>时间</th><th>代码 / 字段</th><th>数据问题</th></tr></thead><tbody>${r.recent_errors.map(e=>`<tr><td class="nowrap">${time(e.at)}</td><td>${esc(e.code)}<small>${esc(e.field)}</small></td><td>${esc(e.error)}</td></tr>`).join('')}</tbody></table></div>`:empty('暂无已留档的问题明细','没有错误明细不等于所有输入已通过检查，以覆盖和验收结果为准。','info')}</section><div id="health-diagnostics">${viewLoading('数据源探针与交易日历')}</div>`;
 }
 const evidenceText = value => esc(value ?? '—');
 const reportButton = id => /^[a-f0-9]{16}$/.test(id ?? '') ?
@@ -505,21 +521,7 @@ function snapshotLabel(record, key) {
     `<p class="cell-meta">最新可用留档 ${evidenceText(record[key])}，并非按所选日期匹配。</p>`;
 }
 function healthDiagnostics(data) {
-  const h = data.history_coverage, u = data.universe_audit;
-  const history = h.available ? snapshotLabel(h,'day')+diagnosticRows([
-    ['核验日期',h.day],['核验时间',dateTime(h.checked_at)],['目标股数',number(h.target_stocks)],['历史完整股数',number(h.complete_history)],
-    ['缺昨日分钟',number(h.missing_previous_minutes)],['缺历史日线',number(h.missing_daily_history)],['说明',h.note]
-  ]) : empty('暂无历史缓存核验','此处不从报告资格或其他指标推算历史覆盖。','database',cliHint(cliCommand('history-coverage',data.day)));
-  const audit = u.available ? snapshotLabel(u,'target_day')+diagnosticRows([
-    ['审计目标日',u.target_day],['审计时间',dateTime(u.checked_at)],['总股数',number(u.total)],
-    ['各市场分布',[['MAIN','主板'],['CHINEXT','创业板'],['STAR','科创板'],['BSE','北交所']].map(([k,l])=>`${l} ${number(u.market_counts[k])}`).join(' · ')],
-    ['官方名录 / 待核验',`${number(u.official_listing_count)} / ${number(u.vendor_listing_pending_exchange)}`],
-    ['开盘啦匹配率',percent(u.kpl_match_rate)],['带时戳报价',number(u.timestamped_quotes)],
-    ['未解析报价 / 缺失 / 错误数',`${number(u.unresolved_quote_count)} / ${number(u.kpl_missing_count)} / ${number(u.error_count)}`]
-  ]) : empty('暂无股票池审计','工作台仅展示已生成的审计摘要，不会读取或展示逐股原始明细。','clipboard',cliHint(cliCommand('audit-universe',data.day)));
-  const historyBadge = !h.available ? badge('暂无记录') : h.all_market_history_complete === true ? badge('完整','good','check') :
-    h.all_market_history_complete === false ? badge('存在缺口','warn','warning') : badge('完整性未记录');
-  return `${sectionHeading('历史覆盖与股票池审计','分别核验历史缓存和股票名录，带时戳报价不代表开盘时点新鲜。')}<div class="detail-grid">${diagnosticPanel('全量历史缓存核验 (history-coverage)',historyBadge,history)}${diagnosticPanel('股票池与时效审计 (universe-audit)',u.available?badge('已留档','blue'):badge('暂无记录'),audit)}</div>`;
+  return `${sectionHeading('数据源探针与交易日历','只读展示米筐 rqsdk 探针留档与本地法定交易日历状态。')}<div class="detail-grid">${calendarPanel(data.calendar,data.env_file)}${probePanel(data.probe)}</div>`;
 }
 function calendarPanel(calendar, env) {
   const calendarExpiry = calendar.days_remaining!=null ? badge(`剩余 ${number(calendar.days_remaining)} 天`,calendar.days_remaining<=30?'warn':'',calendar.days_remaining<=30?'warning':'') : '';
@@ -572,7 +574,7 @@ function bindPlot() {
   const svg=$('.plot',chart), cursor=$('#plot-cursor',chart), tooltip=$('#plot-tooltip',chart);
   const values=state.data.scans.filter(s=>s.interval!=null); let index=state.plotIndex == null ? values.length-1 : Math.min(state.plotIndex,values.length-1);
   const width=svg.viewBox.baseVal.width, span=width-84;
-  const top=Math.max(4,Math.ceil(Math.max(...values.map(s=>s.interval))/2)*2);
+  const {top}=plotScale(values);
   const display=i=>{
     index=Math.max(0,Math.min(values.length-1,i)); state.plotIndex=index; const s=values[index];
     const x=42+(new Date(s.at)-new Date(`${state.data.day}T09:30:00+08:00`))/300000*span, y=163-s.interval/top*134;

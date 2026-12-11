@@ -5,7 +5,6 @@ from logging.handlers import RotatingFileHandler
 import time
 import os
 import sys
-from statistics import median
 from pathlib import Path
 from .common import DataError, canonical, iso, load_config, load_env, now, read_json, stamp, write_json
 from .engine import enrich_report, run_engines
@@ -13,7 +12,7 @@ from .anomaly import RULES_VERSION
 from .evaluation import evaluate
 from .mail import approve, preview, send, send_test_mail, settings
 from .providers import create
-from .providers.public_sources import exchange_calendar
+from .calendar import exchange_calendar
 from .providers.demo import DEMO_DAY, benchmark_latency, demo_outcomes, demo_snapshot
 from .storage import Store
 
@@ -28,11 +27,11 @@ def parser():
     p = argparse.ArgumentParser(description="A股开盘异动双引擎监控（不执行交易）")
     p.add_argument("--config", default=str(ROOT / "config.json"))
     p.add_argument("--env-file", help="只解析 KEY=VALUE，不执行文件中的命令")
-    p.add_argument("--provider", choices=("demo","tushare","gateway","kaipanla","rqsdk"))
+    p.add_argument("--provider", choices=("rqsdk","demo"))
     sub = p.add_subparsers(dest="command",required=True)
     sub.add_parser("demo",help="端到端合成演示，生成两封本地邮件及评估样本")
     brief = sub.add_parser('premarket-brief', help='生成盘前触发价与压制价简报')
-    brief.add_argument('--provider', choices=('demo','tushare','gateway','kaipanla','rqsdk'), default=argparse.SUPPRESS)
+    brief.add_argument('--provider', choices=('rqsdk','demo'), default=argparse.SUPPRESS)
     brief.add_argument('--date')
     brief.add_argument('--output', help='可选：额外保存至给定 .json 或 .html 文件')
     sync = sub.add_parser('sync-notices',help='同步沪深交易所公告并校准异动状态')
@@ -43,7 +42,7 @@ def parser():
     sync.add_argument('--offline',action='store_true')
     sub.add_parser('benchmark-latency',help='合成 3,051 股主板批处理基准')
     sub.add_parser("doctor",help="检查配置、凭据是否存在；不显示秘密")
-    sub.add_parser("probe",help="核验配置数据源的返回、字段和时效；支持匿名来源")
+    sub.add_parser("probe",help="核验米筐 rqsdk 授权、接口能力与配额")
     prep = sub.add_parser("prepare",help="提前预热股票池、历史日线和昨日分钟")
     prep.add_argument("--date",default=now().date().isoformat())
     run = sub.add_parser("run",help="单次采集、计算及邮件预览")
@@ -63,22 +62,10 @@ def parser():
     evaluation = sub.add_parser("evaluate",help="使用后续路径评估冻结候选")
     evaluation.add_argument("--report-id",required=True)
     evaluation.add_argument("--outcomes",required=True)
-    warm = sub.add_parser("warm-history", help="限速预热真实分钟与历史日线，不进入开盘热路径")
-    warm.add_argument("--date", default=now().date().isoformat())
-    warm.add_argument("--limit", type=int, help="仅调试时限制数量；报告明确记录部分预热")
-    topics = sub.add_parser("prepare-topics", help="下载东方财富/新浪完整成分，失败回退受限榜单，保留真实范围")
-    topics.add_argument("--date", default=now().date().isoformat())
-    topics.add_argument("--limit", type=int, help="仅调试时限制板块数；报告标记部分覆盖")
-    scan = sub.add_parser("scan", help="仅验证真实批量扫描与时效覆盖，不生成盘后伪开盘名单")
-    scan.add_argument("--count",type=int,default=3)
     outcomes = sub.add_parser("collect-outcomes", help="收盘后下载真实候选后续路径并评估")
     outcomes.add_argument("--report-id", required=True)
-    audit = sub.add_parser("audit-universe", help="对当前名录、开盘啦匹配和腾讯时间戳做逐股审计")
-    audit.add_argument("--date", default=now().date().isoformat())
     acceptance = sub.add_parser('opening-acceptance',help='核验真实开盘采集、冻结和预览，不发邮件')
     acceptance.add_argument('--date',default=now().date().isoformat())
-    coverage = sub.add_parser('history-coverage',help='逐股核验全量历史缓存；不把样本成功当全市场成功')
-    coverage.add_argument('--date',default=now().date().isoformat())
     sub.add_parser("daemon",help="按北京时间交易日历持续调度")
     sub.add_parser('statistics',help='汇总真实冻结候选的前向评估；去重且排除模拟')
     history = sub.add_parser("history",help="列出历史报告")
@@ -89,20 +76,20 @@ def parser():
 def doctor(cfg,store):
     last = store.cache_get("last_preview")
     day=now().date().isoformat()
+    cal_file = cfg.get('calendar_file') or (cfg.get('kaipanla') or {}).get('calendar_file')
     try:
-        calendar=exchange_calendar(day,cfg.get('kaipanla',{}).get('calendar_file'))
+        calendar=exchange_calendar(day, cal_file)
         expiry_warning=['当前官方日历仅覆盖至%s；下一年度未经官方安排核验前不会猜测开市。'%calendar['calendar_valid_until']]
     except DataError:
         calendar, expiry_warning = {}, ['当日未在已核验的年历覆盖范围内；不要猜测交易日。']
     return {"python":sys.version.split()[0],"timezone":"Asia/Shanghai","provider":cfg["provider"],
             "data_dir":cfg["data_dir"],"reports_dir":cfg["reports_dir"],
             "rules_version":RULES_VERSION,"official_notices":store.official_notice_status(),
-            "credentials_present":{key:bool(os.getenv(key)) for key in ("TUSHARE_TOKEN","MARKET_GATEWAY_URL","MARKET_GATEWAY_TOKEN","SMTP_HOST","SMTP_USER","SMTP_PASSWORD","MAIL_FROM","MAIL_TO", "RQDATAC_USERNAME","RQDATAC_PASSWORD","RQDATAC_URI","RQDATAC_LICENSE")},
+            "credentials_present":{key:bool(os.getenv(key)) for key in ("RQDATAC_USERNAME","RQDATAC_PASSWORD","RQDATAC_URI","RQDATAC_LICENSE","SMTP_HOST","SMTP_USER","SMTP_PASSWORD","MAIL_FROM","MAIL_TO")},
             "poll_seconds":cfg["poll_seconds"],"score_seconds":cfg.get("score_seconds",5),
-            "anonymous_provider_available":True,
             "calendar":{k:v for k,v in calendar.items() if k in ("date","is_open","previous","calendar_valid_until")},
             "email_enabled":cfg["email"].get("enabled"),"last_preview":last.get("folder") if last else None,
-            "warnings":["demo 是合成测试，不是真实行情；匿名来源可用 --provider kaipanla 接入，仍须核验真实数据。",
+            "warnings":["demo 仅用于本地合成测试，真实行情请配置米筐 rqsdk 授权凭据。",
                         "首次正式发送必须先 preview 并由用户执行 approve-preview --confirm。",
                         "系统调度服务须另行安装并保持设备联网、开机不休眠；此检查不会安装服务。"]+expiry_warning}
 
@@ -151,14 +138,15 @@ def main(argv=None):
                 raise DataError('日期必须为 YYYY-MM-DD') from None
             if start > end:
                 raise DataError('起始日期晚于结束日期')
-            days = list(build_calendar_rank(start_day=start,end_day=end,calendar_file=cfg.get('kaipanla',{}).get('calendar_file')))
+            cal_file = cfg.get('calendar_file') or (cfg.get('kaipanla') or {}).get('calendar_file')
+            days = list(build_calendar_rank(start_day=start,end_day=end,calendar_file=cal_file))
             dates = None
-            if cfg.get('kaipanla',{}).get('calendar_file') and days:
+            if cal_file and days:
                 from datetime import timedelta
                 first = min([start] + [r['day'] for r in store.get_official_notices()])
                 last = max([end] + [r['day'] for r in store.get_official_notices()])
                 dates = list(build_calendar_rank(start_day=first,end_day=(date.fromisoformat(last)+timedelta(days=14)).isoformat(),
-                                                 calendar_file=cfg['kaipanla']['calendar_file']))
+                                                 calendar_file=cal_file))
             output(sync_notices_to_store(store,days,args.cache_dir,args.offline,dates))
         elif command == "demo":
             cfg["provider"] = "demo"
@@ -182,7 +170,7 @@ def main(argv=None):
             result=opening_acceptance(store,cfg,args.date)
             write_json(Path(cfg['reports_dir'])/args.date/'opening_acceptance.json',result)
             output(result)
-        elif command in ("probe","prepare","run","daemon","warm-history","prepare-topics","scan","collect-outcomes","audit-universe","history-coverage"):
+        elif command in ("probe","prepare","run","daemon","collect-outcomes"):
             provider = create(cfg,store)
             if command == "probe":
                 result = provider.probe()
@@ -195,39 +183,6 @@ def main(argv=None):
                     output(dict(status='ready',day=args.date,stocks=len(data['stocks'])))
                 else:
                     output(data)
-            elif command in ("warm-history", "prepare-topics"):
-                if cfg["provider"] != "kaipanla":
-                    raise DataError("该命令当前适用于 --provider kaipanla")
-                if args.limit is not None and args.limit <= 0:
-                    raise DataError("limit必须为正数")
-                result = (provider.warm_history(args.date,args.limit) if command=="warm-history"
-                          else provider.prepare_topics(args.date,args.limit))
-                write_json(Path(cfg["reports_dir"])/(command+"-"+args.date+".json"),result)
-                output(result)
-            elif command == "scan":
-                if cfg["provider"] != "kaipanla" or not 1<=args.count<=60:
-                    raise DataError("scan使用kaipanla来源，count须为1—60")
-                provider.prepare(now().date().isoformat())
-                rows=[]
-                starts=[]
-                for _ in range(args.count):
-                    started=time.monotonic()
-                    starts.append(started)
-                    data=provider.snapshot(now())
-                    acquired=now()
-                    store.save_scan(data['asof'][:10],provider.last_scan,acquired)
-                    status=dict(data["acquisition"],observed_at=data["asof"],
-                        acquisition_and_raw_store_seconds=round(time.monotonic()-started,4))
-                    rows.append(status)
-                    time.sleep(max(0,cfg["poll_seconds"]-(time.monotonic()-started)))
-                intervals=[b-a for a,b in zip(starts,starts[1:])]
-                result={"provider":"kaipanla","mode":"live","scans":rows,
-                        "timing":{"count":len(rows),"start_intervals_seconds":[round(x,4) for x in intervals],
-                                  "median_interval_seconds":round(median(intervals),4) if intervals else None,
-                                  "max_interval_seconds":round(max(intervals),4) if intervals else None},
-                        "note":"仅采集检查，不是开盘筛选；盘后时效不足是正常而非伪造时间戳。"}
-                write_json(Path(cfg["reports_dir"])/"live-scan.json",result)
-                output(result)
             elif command == "collect-outcomes":
                 collect = getattr(provider, "collect_outcomes", None)
                 if not callable(collect):
@@ -241,19 +196,6 @@ def main(argv=None):
                 with store.db:
                     store.db.execute("INSERT INTO evaluations VALUES (?,?,?)",(report['id'],iso(now()),canonical(result)))
                 output(result)
-            elif command == 'history-coverage':
-                if cfg['provider']!='kaipanla':raise DataError('history-coverage适用于kaipanla组合源')
-                result=provider.history_coverage(args.date)
-                path=Path(cfg['reports_dir'])/('history-coverage-'+args.date+'.json')
-                write_json(path,result)
-                output(dict({k:v for k,v in result.items() if k!='stocks'},report=str(path)))
-            elif command == "audit-universe":
-                if cfg["provider"]!="kaipanla":
-                    raise DataError("audit-universe适用于kaipanla组合源")
-                result=provider.audit_universe(args.date)
-                path=Path(cfg["reports_dir"])/("universe-audit-"+args.date+".json")
-                write_json(path,result)
-                output(dict({k:v for k,v in result.items() if k!="stocks"},report=str(path)))
             elif command == "daemon":
                 from .scheduler import daemon
                 daemon(cfg,store,provider)

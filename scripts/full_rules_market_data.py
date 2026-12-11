@@ -13,7 +13,6 @@ import verify_exchange_anomaly_formula as octv
 from ashare_monitor import anomaly as core
 from ashare_monitor.common import DataError, load_env, number
 from ashare_monitor.providers.rqsdk import RqsdkProvider, _flags, _records
-from ashare_monitor.providers.tushare import TushareProvider
 
 ROOT = octv.ROOT
 BEGIN, BUNDLE_END = 20260601, 20261030
@@ -160,50 +159,8 @@ def metric_source(data, local, cache, calendar, with_a2, offline, log):
             if with_a2 and number(r.get('free_float_shares')) and r['free_float_shares'] > 0:
                 data['shares'][c].setdefault(d, r['free_float_shares'])
     gaps = {rec['query'].split('-')[1] for rec in log if 'error' in rec}
-    if not (gaps & {'bars', 'index', 'st', 'halt', 'shares'}):
-        return
-    provider = None
-    if not offline:
-        try:
-            provider = TushareProvider({'tushare': dict(token_env='TUSHARE_TOKEN', timeout=15, min_request_interval=.6)}, None)
-        except DataError as e:
-            log.append(dict(query='tushare-fallback', error=str(e)))
-            return
-    for d in calendar:
-        if with_a2 and 'shares' in gaps:
-            rows = cached_query(cache, f'ts-float_share-{d}', lambda: provider.call('daily_basic',
-                'ts_code,float_share', trade_date=str(d)), offline, log)
-            for r in rows or ():
-                if is_main(r['ts_code']) and number(r.get('float_share')) and r['float_share'] > 0:
-                    data['shares'][rq(r['ts_code'])].setdefault(d, r['float_share'] * 10000)
-        if d not in tail:
-            continue
-        if 'index' in gaps:
-            for c in INDEX.values():
-                if d not in data['index'][c]:
-                    rows = cached_query(cache, f'ts-index-{c}-{d}', lambda: provider.call('index_daily',
-                        'ts_code,close,pre_close', ts_code=standard(c), trade_date=str(d)), offline, log)
-                    if rows:
-                        data['index'][c][d] = dict(close=rows[0]['close'], prev_close=rows[0]['pre_close'], origin='Tushare')
-        if 'bars' in gaps:
-            quotes = cached_query(cache, f'ts-daily-{d}', lambda: provider.call('daily',
-                'ts_code,close,pre_close,vol', trade_date=str(d)), offline, log)
-            limits = cached_query(cache, f'ts-stk_limit-{d}', lambda: provider.call('stk_limit',
-                'ts_code,up_limit,down_limit', trade_date=str(d)), offline, log)
-            by_code = {r['ts_code']: r for r in limits or ()}
-            for r in quotes or ():
-                if is_main(r['ts_code']) and (lim := by_code.get(r['ts_code'])):
-                    data['bars'][rq(r['ts_code'])].setdefault(d, dict(close=r['close'], prev_close=r['pre_close'],
-                        limit_up=lim['up_limit'], limit_down=lim['down_limit'], volume=r['vol'] * 100, origin='Tushare'))
-        # Positive ST/suspension evidence is safe; absence in these secondary
-        # event lists alone does not certify a negative status.
-        for kind, endpoint, text in [('st', 'stock_st', 'ts_code'), ('halt', 'suspend_d', 'ts_code,suspend_type')]:
-            if kind in gaps:
-                rows = cached_query(cache, f'ts-{endpoint}-{d}', lambda: provider.call(endpoint,
-                    text, trade_date=str(d)), offline, log)
-                for r in rows or ():
-                    if is_main(r['ts_code']) and (kind == 'st' or r.get('suspend_type') == 'S'):
-                        data[kind][rq(r['ts_code'])].setdefault(d, True)
+    if gaps & {'bars', 'index', 'st', 'halt', 'shares'}:
+        log.append(dict(query='rqdatac-gap', error=f'未覆盖缺口: {sorted(gaps)}'))
 
 
 def positive(value):

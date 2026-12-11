@@ -94,9 +94,8 @@ def load_config(path):
     for field, default in (("data_dir", "data"), ("reports_dir", "reports")):
         cfg.setdefault(field, default)
         cfg[field] = str((root / cfg[field]).resolve())
-    tushare = cfg.setdefault('tushare', {})
-    if tushare.get('reference_file'):
-        tushare['reference_file'] = str((root / tushare['reference_file']).resolve())
+    if cfg.get('calendar_file'):
+        cfg['calendar_file'] = str((root / cfg['calendar_file']).resolve())
     anomaly = cfg.setdefault('anomaly', {})
     for key, value in {'rules_version':'2026-07-06', 'mainboard_only':True, 'near_trigger_price_pct':2.,
                        'index_scenarios':[-1.,0.,1.], 'push_all_triggered':True, 'push_near_trigger':True}.items():
@@ -123,13 +122,6 @@ def load_config(path):
     cfg.setdefault("score_seconds", 5)
     if not number(cfg["score_seconds"]) or cfg["score_seconds"] < cfg["poll_seconds"]:
         raise DataError("评分周期必须不短于行情轮询周期")
-    if cfg.get("kaipanla"):
-        settings = cfg.get("kaipanla", {})
-        for key in ("reference_file", "calendar_file", "vendor_universe_file"):
-            if settings.get(key):
-                settings[key] = str((root/settings[key]).resolve())
-        if settings.get("workers", 4) not in range(1,9):
-            raise DataError("后台详情并发数须为1—8")
     return cfg
 
 

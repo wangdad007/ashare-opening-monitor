@@ -30,13 +30,7 @@ runtime.mkdir(parents=True)
 shutil.copytree(ROOT/'ashare_monitor',runtime/'ashare_monitor',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
 for folder in ('data','reports'):(runtime/folder).mkdir()
 config=json.loads((ROOT/'config.live.json').read_text(encoding='utf-8'))
-config['provider']='kaipanla';config['email']['enabled']=False
-vendor=ROOT/config['kaipanla']['vendor_universe_file']
-if vendor.is_file():
-    shutil.copy2(vendor,runtime/'data'/'vendor-universe.json')
-    config['kaipanla']['vendor_universe_file']='data/vendor-universe.json'
-reference=ROOT/'data'/'reference.json'
-if reference.is_file():shutil.copy2(reference,runtime/'data'/'reference.json')
+config['provider']='rqsdk';config['email']['enabled']=False
 (runtime/'config.live.json').write_text(json.dumps(config,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
 # A consistent online backup includes WAL changes, unlike copying just the db.
 original=ROOT/'data'/'monitor.sqlite3'

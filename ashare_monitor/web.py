@@ -18,15 +18,14 @@ import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .common import DataError
-from .providers.public_sources import exchange_calendar
+from .calendar import exchange_calendar
 
 TZ = timezone(timedelta(hours=8))
 STATIC = Path(__file__).with_name("web_static")
 PROJECT = Path(__file__).resolve().parent.parent
 REPORT_ID = re.compile(r"^[a-f0-9]{16}$")
-CREDENTIAL_KEYS = ("TUSHARE_TOKEN", "MARKET_GATEWAY_URL", "MARKET_GATEWAY_TOKEN", "SMTP_HOST", "SMTP_USER",
-                   "SMTP_PASSWORD", "MAIL_FROM", "MAIL_TO", "RQDATAC_USERNAME", "RQDATAC_PASSWORD",
-                   "RQDATAC_URI", "RQDATAC_LICENSE")
+CREDENTIAL_KEYS = ("RQDATAC_USERNAME", "RQDATAC_PASSWORD", "RQDATAC_URI", "RQDATAC_LICENSE",
+                   "SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "MAIL_FROM", "MAIL_TO")
 DELIVERY_FIELDS = ('day', 'engine', 'report_id', 'status', 'updated_at')
 FORWARD_MODE = 'live_forward_records_only'
 FORWARD_FIELDS = ('mode', 'generated_at', 'frozen_reports', 'evaluated_reports', 'pending_reports',
@@ -54,10 +53,10 @@ CATCH_ALL_FIELDS = ('day', 'code', 'rule', 'name', 'source', 'excerpt')
 RESET_FIELDS = ('ord_reset_day', 'sev_reset_day', 's1_reset_day', 's3_reset_day')
 JOB_NAMES = ('prepared', 'premarket_brief', 'official_reconcile', 'opening_stream', 'checkpoint_0933',
              'frozen_0935', 'mail_attempted', 'evaluated', 'opening_acceptance')
-JOB_FIELDS = ('status', 'at', 'started_at', 'preview_completed_at', 'checked_at', 'report_id', 'stocks', 'rows')
+JOB_FIELDS = ('status', 'at', 'started_at', 'preview_completed_at', 'checked_at', 'report_id', 'stocks', 'rows', 'snapshot_count', 'provider')
 ACCEPTANCE_CHECKS = ('real_window_records', 'discovery_complete', 'opening_start_observed', 'opening_end_observed',
-                     'no_discovery_gap_above_2_seconds', 'timestamped_quote_coverage', 'same_window_coverage',
-                     'minute_0933_coverage', 'daily_history_coverage', 'complete_concept_catalogue',
+                     'snapshot_cadence_within_limit', 'no_discovery_gap_above_2_seconds', 'timestamped_quote_coverage',
+                     'same_window_coverage', 'minute_0933_coverage', 'daily_history_coverage', 'complete_concept_catalogue',
                      'frozen_input_before_cutoff', 'valid_frozen_report', 'preview_by_093510', 'preview_by_0936',
                      'statutory_benchmarks')
 ACQUISITION = ("discovery_matched", "discovery_expected", "fresh_timestamped_quotes",
@@ -446,7 +445,7 @@ class Dashboard:
         day = selected_day(day)
         result = {"day": day, "today": today, "now": datetime.now(TZ).isoformat(timespec="seconds"),
                   "service": self.service(), "settings": self.settings(), "days": [], "report": None,
-                  "acceptance": None, "scans": [], "jobs": {}, "database_available": False}
+                  "acceptance": None, "scans": [], "scan_source": None, "jobs": {}, "database_available": False}
         days = set(self._brief_days())
         brief, html_available = self._brief(day)
         result['premarket'] = dict(available=isinstance(brief, dict), html_available=html_available)
@@ -456,7 +455,7 @@ class Dashboard:
         with self.connection() as db:
             result['database_available'] = db is not None
             tables = self._tables(db)
-            for table in ('reports', 'scans', 'official_notice_days'):
+            for table in ('reports', 'snapshots', 'scans', 'official_notice_days'):
                 if table in tables:
                     days.update(r[0] for r in db.execute(f'SELECT DISTINCT day FROM {table} WHERE day IS NOT NULL ORDER BY day DESC LIMIT 120'))
             if 'reports' in tables:
@@ -467,17 +466,39 @@ class Dashboard:
                     if not report["synthetic"]:
                         result["report"] = report
                         break
-            if 'scans' in tables:
-                rows = db.execute("SELECT received_at FROM scans WHERE day=? AND substr(received_at,12,8)>='09:30:00' AND substr(received_at,12,8)<'09:35:00' ORDER BY received_at LIMIT 5000", (day,))
-                prev = None
-                for row in rows:
-                    stamp = datetime.fromisoformat(row[0])
-                    result["scans"].append({"at": row[0], "interval": round((stamp - prev).total_seconds(), 3) if prev else None})
-                    prev = stamp
+            snap_rows = []
+            if 'snapshots' in tables:
+                snap_rows = db.execute(
+                    "SELECT received_at FROM snapshots WHERE day=? AND provider!='demo' "
+                    "AND substr(received_at,12,8)>='09:30:00' AND substr(received_at,12,8)<'09:35:00' "
+                    "ORDER BY received_at LIMIT 5000",
+                    (day,),
+                ).fetchall()
+            cadence_rows = snap_rows
+            if cadence_rows:
+                result["scan_source"] = "snapshots"
+            elif 'scans' in tables:
+                cadence_rows = db.execute(
+                    "SELECT received_at FROM scans WHERE day=? AND substr(received_at,12,8)>='09:30:00' "
+                    "AND substr(received_at,12,8)<'09:35:00' ORDER BY received_at LIMIT 5000",
+                    (day,),
+                ).fetchall()
+                if cadence_rows:
+                    result["scan_source"] = "scans"
+            prev = None
+            for row in cadence_rows:
+                stamp = datetime.fromisoformat(row[0])
+                result["scans"].append({"at": row[0], "interval": round((stamp - prev).total_seconds(), 3) if prev else None})
+                prev = stamp
             if 'jobs' in tables:
                 for row in db.execute("SELECT name,payload FROM jobs WHERE day=?", (day,)):
                     if row["name"] in JOB_NAMES:
                         result['jobs'][row['name']] = self._job(row['name'], row['payload'])
+            if snap_rows:
+                if 'opening_stream' not in result['jobs']:
+                    result['jobs']['opening_stream'] = {'started_at': snap_rows[0][0], 'snapshot_count': len(snap_rows)}
+                else:
+                    result['jobs']['opening_stream'].setdefault('snapshot_count', len(snap_rows))
             result['mail_status'] = self._mail_status(db, tables, day, result['jobs'].get('mail_attempted'),
                                                       result['settings']['email_enabled'])
             synced_days, latest = self._notice_days_status(db, tables)
@@ -488,7 +509,7 @@ class Dashboard:
         acceptance_file = self._safe_report_file(Path(day) / "opening_acceptance.json")
         acceptance = read_json(acceptance_file) if acceptance_file else None
         if acceptance:
-            result["acceptance"] = pick(acceptance, ("status", "scan_count", "checked_at", "first_received_at",
+            result["acceptance"] = pick(acceptance, ("status", "scan_count", "max_gap_seconds", "checked_at", "first_received_at",
                          "last_received_at", "median_receive_interval_seconds", "max_receive_interval_seconds"))
             result["acceptance"]['checks'] = {k: v for k, v in pick(acceptance.get('checks'), ACCEPTANCE_CHECKS).items()
                                               if type(v) is bool}
@@ -618,7 +639,7 @@ class Dashboard:
     def _calendar_diagnostic(self, cfg):
         today = selected_day(None)
         try:
-            custom = (cfg.get('kaipanla') or {}).get('calendar_file')
+            custom = cfg.get('calendar_file') or (cfg.get('kaipanla') or {}).get('calendar_file')
             if custom:
                 path = self.root / custom
                 # The configured directory is explicit, but do not follow an alias to a different file type or directory.

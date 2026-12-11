@@ -2,40 +2,15 @@
   "provider": "demo",
   "data_dir": "data",
   "reports_dir": "reports",
-  "poll_seconds": 1,
+  "poll_seconds": 3,
+  "score_seconds": 5,
   "max_quote_age_seconds": 60,
   "min_market_coverage": 0.9,
   "follow_success_pct": 3.0,
-  "gateway": {
-    "url_env": "MARKET_GATEWAY_URL",
-    "token_env": "MARKET_GATEWAY_TOKEN",
-    "min_request_interval": 1.0,
-    "timeout": 20
-  },
-  "tushare": {
-    "token_env": "TUSHARE_TOKEN",
-    "min_request_interval": 0.6,
-    "timeout": 15,
-    "batch_size": 300,
-    "minute_label": "UNCONFIRMED",
-    "reference_file": "data/reference.json"
-  },
   "email": {
     "enabled": false,
     "ssl": true,
     "port": 465
-  },
-  "score_seconds": 5,
-  "kaipanla": {
-    "workers": 4,
-    "scan_timeout": 3,
-    "detail_interval": 0.3,
-    "quote_batch_size": 300,
-    "quote_refresh_seconds": 10,
-    "minute_refresh_seconds": 30,
-    "watch_min_gain_pct": 0.5,
-    "reference_file": "data/reference.json",
-    "vendor_universe_file": "reports/market-universe-20261130.json"
   },
   "anomaly": {
     "rules_version": "2026-07-06",
