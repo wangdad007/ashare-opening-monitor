@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import math
@@ -10,6 +12,18 @@ TZ = ZoneInfo("Asia/Shanghai")
 
 class DataError(Exception):
     """An actionable data/configuration failure, with no secret-bearing payload."""
+
+
+@contextmanager
+def live_process_lock(data_dir, owner):
+    path = Path(data_dir) / "scheduler.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DataError(f"已有实盘进程运行，无法启动 {owner}（{path}）") from None
+        yield  # Closing the descriptor releases the lock, including on exceptions.
 
 
 def now():

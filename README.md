@@ -132,6 +132,53 @@ docker-compose.yml      RQSDK 调度与可选只读工作台
 requirements-rqsdk.txt  可选米筐 SDK 版本
 ```
 
+## 3 秒涨速与双层妖股联动 Demo
+
+独立命令 `surge-demo`，不更改原开盘/严重异动引擎、调度或邮件审批。要求本地已有
+`data/monster_dual_layer_db.json`（可用 `--db-path` 指定）。默认不发邮件。
+
+```bash
+# 离线验收：合成行情、12 帧、5 封 HTML/JSON 预览，不调用米筐
+.venv/bin/python -m ashare_monitor --config config.live.json --env-file .env surge-demo --mode replay --source synthetic --date 2026-12-11
+
+# 周一建议：在北京时间 09:15 前启动，先看本地预览
+.venv/bin/python scripts/run_monday_surge_demo.py --mode snapshot --scope smart --date 2026-12-14
+
+# 推送版：smart 默认订阅 V4 与四大指数，试用账号仍受配额保护
+.venv/bin/python scripts/run_monday_surge_demo.py --mode ws --scope smart --date 2026-12-14
+
+# 小样本历史回放：首次拉取，之后按日期与证券池复用 gzip 缓存，无米筐调用
+.venv/bin/python scripts/run_monday_surge_demo.py --mode replay --source rqdatac --date 2026-12-11 --core-limit 2
+
+# 真实盘中记录回填：北京时间 15:05 后运行
+.venv/bin/python scripts/run_monday_surge_demo.py --mode backfill-ledger --date 2026-12-14
+
+# 轻量权限复测；报告只写本地。除非明确安排流量，不加 --full-benchmark
+.venv/bin/python scripts/probe_rqdatac_realtime.py --env-file .env --skip-heavy
+```
+
+- **实时发送是显式选项**：只在 `snapshot` / `ws` 加 `--send-email` 才会连接所配置的 SMTP。支持 SSL 465 或配置 `SMTP_SSL=false` 的 STARTTLS 587。发送最多 60 封/自然日，跨两个实时传输模式累计；股票代码和定时窗口分别冷却 180 秒。SMTP 接收不等同于收件箱送达。
+- **试用配额**：`smart` 每 3 秒轮询四大指数与 6 只精选股；可改为 `--core-limit 30`，但会更早降级。竞价、早盘、午后、尾盘各允许一次扩围的两帧扫描，上证确认拐点也可触发扩围。默认扩围 V4 425 只，`--wide-scope all` 扩至库内所有 5,025 只沪深股。`--scope v4/all` 连续轮询不是试用推荐方案。
+- **预算边界**：默认 350 MiB/日（计入已见账户用量）与服务端 150 MiB 安全底线。快照以保守估算扣账，WS 以网络字节估算；服务端计费可能延迟，两者都不是米筐的计费承诺。接近预算时缩到指数与最多 2 只 S 级股，再缩到指数或暂停。索引行情、订阅覆盖与能否构成涨速排名以实际收到的有效帧为准。
+- **输出口径**：`reports/surge_demo/YYYY-MM-DD/` 保存 HTML/JSON，`data/surge_alerts_ledger.jsonl` 含送信、预览及限流状态。回放单次内去重，重新回放仍可生成独立预览；历史行情时间不能用于计算实时接收延迟。实时台账回填用信号时价格作分母，取目标时刻及之后不足一分钟的非复权分钟收盘价；午休、停牌、临近收盘缺数据时保留空值，不补造结果。回填摘要的正收益率是已观测样本口径，不是策略准确率。
+- **北交所边界**：`920799 艾融软件` 保留于联动卡片并明确提示需券商端观察，不订阅、不向米筐发出该股票的快照、历史或回填请求。
+
+### 李教授步骤二插件
+
+`ashare_monitor/surge_factors.py` 定义 `QuoteTick`、`MarketTickContext`、`TriggerSignal` 与 `TriggerFactor`。
+通过 `--factor-plugin module.path:ClassName` 启动时动态加载本机可信的无参类；参数可重复，叠加多个因子。
+同名 `professor_li` 替换默认空插槽，不需要修改主引擎、联动库或邮件渲染。不在运行中重载源文件。
+
+`ctx.extensions[order_book_id]` 可由点时数据集成提供以下可选值；因子也可通过
+`TriggerSignal.metrics` 随信号输出这些字段，邮件自动显示。Demo 不把未接入的值填成 0 或伪造排名。
+
+| 扩展字段 | 含义 |
+| --- | --- |
+| `ths_limit_up_rank_score` | 同花顺涨停排序分 |
+| `limit_up_count` | 当天截至当前时点的全市场涨停家数 |
+| `intraday_max_return_zscore` | 日内最大回报/波动率 Z-score |
+| `turning_point_signal` | 上涨转折点信号 |
+
 ## 交付文档
 
 - [数据源调查、实际接口核验与权限缺口](docs/DATA_SOURCE_REPORT.md)

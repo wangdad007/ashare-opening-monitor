@@ -30,6 +30,10 @@ def parser():
     p.add_argument("--provider", choices=("rqsdk","demo"))
     sub = p.add_subparsers(dest="command",required=True)
     sub.add_parser("demo",help="端到端合成演示，生成两封本地邮件及评估样本")
+    from .surge_demo import add_arguments as add_surge_arguments
+    add_surge_arguments(sub.add_parser("surge-demo", help="3秒涨速、双层联动与邮件预览"))
+    from .golden_windows import add_arguments as add_golden_arguments
+    add_golden_arguments(sub.add_parser("golden-windows", help="4个固定黄金窗全市场股民简报邮件 + 4小时V4/三板组WS主动推送监控"))
     brief = sub.add_parser('premarket-brief', help='生成盘前触发价与压制价简报')
     brief.add_argument('--provider', choices=('rqsdk','demo'), default=argparse.SUPPRESS)
     brief.add_argument('--date')
@@ -103,8 +107,18 @@ def main(argv=None):
         cfg = load_config(args.config)
         if args.provider:
             cfg["provider"] = args.provider
-        Path(cfg["data_dir"]).mkdir(parents=True,exist_ok=True)
         logging.Formatter.converter = staticmethod(lambda seconds: time.gmtime(seconds + 8*3600))
+        if args.command == "surge-demo":
+            logging.basicConfig(level=logging.INFO,format="%(asctime)s CST %(levelname)s %(message)s",handlers=[logging.StreamHandler()])
+            from .surge_demo import run_command
+            output(run_command(args, cfg))
+            return 0
+        if args.command == "golden-windows":
+            logging.basicConfig(level=logging.INFO,format="%(asctime)s CST %(levelname)s %(message)s",handlers=[logging.StreamHandler()])
+            from .golden_windows import run_command as run_golden_command
+            output(run_golden_command(args, cfg))
+            return 0
+        Path(cfg["data_dir"]).mkdir(parents=True,exist_ok=True)
         logging.basicConfig(level=logging.INFO,format="%(asctime)s CST %(levelname)s %(message)s",
                             handlers=[logging.StreamHandler(),RotatingFileHandler(Path(cfg["data_dir"])/"monitor.log",maxBytes=10000000,backupCount=5,encoding="utf-8")])
         store = Store(cfg["data_dir"])

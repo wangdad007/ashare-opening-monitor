@@ -4,6 +4,8 @@ __pycache__/
 *.pyc
 data/*
 !data/.gitkeep
+!data/monster_dual_layer_db.json
+!data/sanbanzu_pool.json
 reports/*
 !reports/.gitkeep
 *.egg-info/

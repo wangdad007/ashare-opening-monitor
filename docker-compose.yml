@@ -9,11 +9,33 @@ services:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     restart: unless-stopped
     env_file: .env
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
     volumes:
+      - ./ashare_monitor:/app/ashare_monitor:ro
       - ${MONITOR_CONFIG_FILE:-./config.rqsdk.example.json}:/app/config.live.json:ro
       - ./data:/app/data
       - ./reports:/app/reports
-    command: ["python", "-m", "ashare_monitor", "--config", "/app/config.live.json", "daemon"]
+    command:
+      - python
+      - -m
+      - ashare_monitor
+      - --config
+      - /app/config.live.json
+      - golden-windows
+      - --mode
+      - daemon
+      - --ws-scope
+      - v4
+      - --ws-sanbanzu-scope
+      - all
+      - --daily-budget-mb
+      - "850"
+      - --safety-floor-mb
+      - "80"
+      - --golden-reserve-mb
+      - "60"
+      - --send-email
   web:
     profiles: ["web"]
     build:

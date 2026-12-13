@@ -1,9 +1,8 @@
-import fcntl
 import logging
 import signal
 import time
 from pathlib import Path
-from .common import DataError, at, iso, now, stamp
+from .common import DataError, at, iso, live_process_lock, now, stamp
 from .engine import enrich_report, failure_report, prepare_anchors, run_engines
 from .premarket import make_brief, write_brief
 from .mail import preview, send
@@ -38,24 +37,18 @@ def freeze(store, cfg, day, phase="frozen_0935", *, provider=None, anchors=None,
 def daemon(cfg, store, provider):
     if cfg["provider"] == "demo":
         raise DataError("自动交易日监控禁止使用 demo；先配置真实行情源")
-    lock = open(Path(cfg["data_dir"]) / "scheduler.lock", "a+")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        lock.close()
-        raise DataError("已有调度进程在运行") from None
-    stopped = [False]
-    def stop(*_):
-        stopped[0] = True
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-    LOG.info("调度已启动，时区 Asia/Shanghai；正式邮件 enabled=%s", cfg["email"].get("enabled"))
-    next_poll = 0.
-    next_score = 0.
-    next_calendar = 0.
-    calendar_day, calendar = None, None
-    anchors, premarket_summary = None, None
-    try:
+    with live_process_lock(cfg["data_dir"], "scheduler"):
+        stopped = [False]
+        def stop(*_):
+            stopped[0] = True
+        signal.signal(signal.SIGINT, stop)
+        signal.signal(signal.SIGTERM, stop)
+        LOG.info("调度已启动，时区 Asia/Shanghai；正式邮件 enabled=%s", cfg["email"].get("enabled"))
+        next_poll = 0.
+        next_score = 0.
+        next_calendar = 0.
+        calendar_day, calendar = None, None
+        anchors, premarket_summary = None, None
         while not stopped[0]:
             current = now()
             day, clock = current.date().isoformat(), current.strftime("%H:%M:%S")
@@ -208,6 +201,3 @@ def daemon(cfg, store, provider):
                 store.job(day,'opening_acceptance',{'status':result['status'],'checked_at':result['checked_at']})
                 LOG.info('开盘采集验收：%s；未通过项=%s',result['status'],[k for k,v in result['checks'].items() if not v])
             time.sleep(.05 if "09:29:00" <= clock <= "09:37:00" else 10)
-    finally:
-        fcntl.flock(lock,fcntl.LOCK_UN)
-        lock.close()
