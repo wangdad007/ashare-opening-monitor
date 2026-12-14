@@ -641,7 +641,8 @@ function detail(requestRef){
   draw();
   if(!picked||$('classic').hidden||loading)return;
   // Automatic selection needs the same one-time history backfill as a click.
-  const refOn=(!loaded||requestRef)&&!board.is_demo&&data.day===today();
+  const latestDay=data.available_days?.[0]||data.day;
+  const refOn=(!loaded||requestRef)&&!board.is_demo&&(data.day===today()||data.day===latestDay);
   if(!requestRef&&loadStamp){
     if(loaded&&(board.is_demo||data.day!==today()||!interval()))return;
     if(Date.now()-loadStamp<Math.max(loaded?1000:3000,interval()))return;

@@ -126,6 +126,27 @@ def test_login_throttle(live, proxy):
     assert login(server.access_token, **first)[0] == 303
 
 
+def test_after_midnight_latest_day_chart_backfill(tmp_path):
+    from datetime import date, timedelta
+    import json
+    from ashare_monitor.web import Dashboard, selected_day
+    yesterday = (date.fromisoformat(selected_day(None)) - timedelta(days=1)).isoformat()
+    folder = tmp_path / "reports" / "golden_windows" / yesterday
+    folder.mkdir(parents=True)
+    tick = dict(code="600396.XSHG", price=10.13, pre_close=9.21, open_price=9.30, high=10.13, low=9.28,
+                tick_time=yesterday + "T15:00:02+08:00", volume=200)
+    (folder / "live_board.json").write_text(json.dumps(dict(day=yesterday, mode="live", stocks=[tick])), encoding="utf-8")
+    with (
+        patch("ashare_monitor.web._fetch_kline", return_value=dict(bars=[dict(date="2026-12-11", open=9, high=9.5, low=8.9, close=9.21, volume=100)])) as k,
+        patch("ashare_monitor.web._fetch_minute", return_value=dict(day=yesterday, pre_close=9.21, points=[dict(t="09:30", price=9.30), dict(t="15:00", price=10.13)])) as m,
+    ):
+        chart = Dashboard(tmp_path).stock_chart("600396.XSHG", yesterday, True)
+        assert chart["kline"]["source"] == "公开参照日K（腾讯）"
+        assert len(chart["kline"]["bars"]) == 2
+        assert len(chart["minute"]["points"]) == 2
+        assert k.call_count >= 1 and m.call_count >= 1
+
+
 def test_zoom_and_auto_selection():
     js = Path(__file__).parents[1]/"ashare_monitor/web_static/live.js"
     subprocess.run(["node", "--check", js], check=True)

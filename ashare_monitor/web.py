@@ -548,7 +548,10 @@ class Dashboard:
                         meta = extra_meta.get('stocks', {}) | meta
                 except (ValueError, EOFError, OSError, zlib.error):
                     pass
-        online = ref and not demo and day == selected_day(None)
+        today_day = selected_day(None)
+        latest_day = self._board_days(None)[0]
+        recent_latest = (day == latest_day and 0 <= (date.fromisoformat(today_day) - date.fromisoformat(day)).days <= 14)
+        online = ref and not demo and (day == today_day or recent_latest)
         rows = {r.get('code'): r for key in ('indices', 'stocks')
                 for r in list_items(board.get(key)) if isinstance(r, dict)}
 
