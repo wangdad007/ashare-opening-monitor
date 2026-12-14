@@ -3,6 +3,9 @@ import argparse
 import gzip
 import zlib
 import hmac
+import ipaddress
+import secrets
+import ssl
 from http.cookies import CookieError, SimpleCookie
 from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
@@ -22,7 +25,7 @@ from statistics import mean
 import subprocess
 import sys
 import time
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .anomaly_radar import COMPACT, attach_radar, evaluate_anomaly_radar, load_anchors, load_anomaly_watchlists
 from .common import DataError
@@ -219,7 +222,7 @@ RISK_FIELDS = """
 LIVE_NUMBERS = set(QUOTA) | set(LATENCY) | set(LATENCY.values()) | set(RADAR_COUNTS) | set("""
     schema_version subscribed_count frames tracked_stocks up down flat limit_up limit_down total strong_up
     big_drop trigger_count price pre_close open_price change_pts gain_pct amount volume high low b1 a1 lag_ms
-    avg_price bar_vol weibi_pct now_vol_lots total_vol_lots amplitude_pct open_gain_pct turnover_pct vol_ratio
+    bid_volume ask_volume avg_price bar_vol weibi_pct now_vol_lots total_vol_lots amplitude_pct open_gain_pct turnover_pct vol_ratio
     float_shares total_shares float_mv total_mv gain_5d_pct speed_3s_pct speed_1m_pct speed_5m_pct seal_amount
     anomaly_trigger_price anomaly_safe_price anomaly_today_space_pct anomaly_tomorrow_space_pct
     move_pct window_money total_amount universe synced_days states day_index remaining_days pct
@@ -549,6 +552,10 @@ class Dashboard:
         rows = {r.get('code'): r for key in ('indices', 'stocks')
                 for r in list_items(board.get(key)) if isinstance(r, dict)}
 
+        history_by_code = board.get('surge_history')
+        if not isinstance(history_by_code, dict):
+            history_by_code = {}
+
         def series(symbol):
             info = extra.get(symbol, {})
             overlay = overlays.get(symbol) or (info if info.get('trigger_price') else None)
@@ -603,6 +610,8 @@ class Dashboard:
             gain = (price/pre-1)*100 if price and pre else row.get('gain_pct')
             return dict(code=symbol, anomaly=_risk_row(overlay), pre_close=pre, name=row.get('name') or BOARD_INDICES.get(symbol),
                         minute=minute, kline=kline, price=price, gain_pct=gain,
+                        book=pick_rows(row.get('book'), ('b1','bid_volume','a1','ask_volume'), 5),
+                        surge=pick_rows(history_by_code.get(symbol), ('t','speed_3s_pct'), 60),
                         sparkline=pick_rows(row.get('sparkline'), ('t','price','gain_pct','tick_time'), 60))
 
         related = None if code in BOARD_INDICES else {
@@ -1330,10 +1339,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
+        # no-referrer turns the Origin of browser form POSTs into "null".
+        form_page = self.path.partition("?")[0] in ("/live", "/live/login")
+        self.send_header("Referrer-Policy", "same-origin" if form_page else "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox" if preview else "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def stream_board(self, day):
         server = self.server
@@ -1389,57 +1401,143 @@ class Handler(BaseHTTPRequestHandler):
             with server._sse_lock:
                 server._sse_clients -= 1
 
+    @property
+    def secure(self):
+        return isinstance(self.connection, ssl.SSLSocket) or (
+            self.server.trusted_proxy and self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+        )
+
+    def signature(self, payload):
+        key = hmac.digest(self.server.access_token.encode(), b"ashare/live/session", "sha256")
+        return hmac.digest(key, payload.encode(), "sha256").hex()
+
+    def session_valid(self):
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return False
+        cookie = cookies.get("ashare_live_session")
+        if not cookie or not re.fullmatch(r"v1\.[0-9]{1,12}\.[0-9a-f]{32}\.[0-9a-f]{64}", cookie.value):
+            return False
+        payload, signature = cookie.value.rsplit(".", 1)
+        return int(payload.split(".")[1]) > time.time() and hmac.compare_digest(signature, self.signature(payload))
+
+    def redirect(self, target, *, login=False, remember=False, logout=False, status=303):
+        self.send_response(status)
+        if login or logout:
+            value = ""
+            if login:
+                expiry = int(time.time()) + (2592000 if remember else 86400)
+                payload = f"v1.{expiry}.{secrets.token_hex(16)}"
+                value = payload + "." + self.signature(payload)
+            attrs = "; HttpOnly; SameSite=Lax; Path=/" + ("; Secure" if self.secure else "")
+            age = "; Max-Age=0" if logout else "; Max-Age=2592000" if remember else ""
+            self.send_header("Set-Cookie", "ashare_live_session=" + value + attrs + age)
+        self.send_header("Location", target)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def login_page(self, status=200, error=""):
+        body = (STATIC / "login.html").read_text(encoding="utf-8").replace("<!--error-->", error)
+        return self.send_content(status, body, "text/html; charset=utf-8")
+
+    def login_client(self):
+        if self.server.trusted_proxy:
+            raw = self.headers.get("X-Real-IP") or self.headers.get("X-Forwarded-For", "").split(",")[0]
+            try:
+                return str(ipaddress.ip_address(raw.strip()))
+            except ValueError:
+                pass
+        return self.client_address[0]
+
+    def do_POST(self):
+        path = self.path.partition("?")[0]
+        if path not in ("/live/login", "/live/logout") or not self.server.access_token:
+            return self.method_denied()
+        hosts = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        scheme = "https" if self.secure else "http"
+        if (len(hosts) != 1 or not hosts[0] or self.headers.get("Sec-Fetch-Site") == "cross-site"
+                or origins and origins != [f"{scheme}://{hosts[0]}"]):
+            return self.send_content(403, {"error": "仅允许同源提交"})
+        if path == "/live/logout":
+            return self.redirect("/live/login", logout=True)
+        length = self.headers.get("Content-Length", "")
+        if (not re.fullmatch("[0-9]{1,4}", length) or int(length) > 4096
+                or self.headers.get_all("Content-Length") != [length] or "Transfer-Encoding" in self.headers
+                or self.headers.get_content_type() != "application/x-www-form-urlencoded"):
+            return self.send_content(400, {"error": "请使用登录表单"})
+        form = parse_qs(self.rfile.read(int(length)).decode("utf-8", "replace"))
+        candidate = form.get("passcode", [""])[0]
+        client = self.login_client()
+        with self.server.login_lock:
+            now = time.monotonic()
+            failures = self.server.failures
+            # A fixed window bounds both memory and the duration of lockouts.
+            for key in list(failures):
+                if failures[key][0] <= now:
+                    del failures[key]
+            until, count = failures.get(client, (now + 300, 0))
+            limited = count >= 10 or (client not in failures and len(failures) >= 4096)
+            valid = not limited and hmac.compare_digest(candidate.encode(), self.server.access_token.encode())
+            if valid:
+                failures.pop(client, None)
+            elif not limited:
+                failures[client] = (until, count + 1)
+        if limited:
+            return self.login_page(429, "尝试次数过多，请在 5 分钟后重试。")
+        if not valid:
+            return self.login_page(401, "访问口令错误，请重新输入。")
+        # /live is the sole navigable live page. Never echo a supplied URL.
+        return self.redirect("/live", login=True, remember="remember" in form)
+
     def do_GET(self):
         hosts = self.headers.get_all("Host", [])
         local = (self.client_address[0] in ("127.0.0.1", "::1") and len(hosts) == 1
                  and re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?", hosts[0], re.I))
         parsed = urlsplit(self.path)
         path = unquote(parsed.path)
-        landing_navigation = (path in ("/", "/index.html", "/live")
+        proxy = self.server.trusted_proxy
+        live_only = proxy or not local
+        token = self.server.access_token
+        landing_navigation = (path in ("/", "/index.html", "/live", "/live/login")
                               and self.headers.get("Sec-Fetch-Mode") == "navigate"
                               and self.headers.get("Sec-Fetch-Dest") == "document")
-        remote = not local
-        token = self.server.access_token
-        if ((remote and not token and not self.server.trusted_proxy)
+        if ((not local and not token and not proxy)
                 or (self.headers.get("Sec-Fetch-Site") == "cross-site" and not landing_navigation)):
             return self.send_content(403, {"error": "只允许本机同源访问"})
         query = parse_qs(parsed.query)
         value = lambda key, default="": query.get(key, [default])[0]
         golden = GOLDEN_ROUTE.fullmatch(path)
-        if remote:
-            if path not in ('/live', '/live.css', '/live.js', '/api/live-board', '/api/live-board/stream', '/api/stock-chart') and not golden:
-                return self.send_content(403, {"error": "仅允许访问实时对表"})
-
-        if remote and token:
-            def valid(candidate):
-                return hmac.compare_digest(candidate.encode(), token.encode())
-
-            if path == '/live' and valid(value('token')):
-                self.send_response(302)
-                self.send_header('Set-Cookie', f'ashare_live_token={quote(token, safe="")}; HttpOnly; SameSite=Lax; Path=/')
-                self.send_header('Location', '/live')
-                self.send_header('Cache-Control', 'no-store')
-                self.send_header('Referrer-Policy', 'no-referrer')
-                self.end_headers()
-                return
-            cookies = SimpleCookie()
-            try:
-                cookies.load(self.headers.get('Cookie', ''))
-            except CookieError:
-                cookies.clear()
-            cookie = cookies.get('ashare_live_token')
-            if not (valid(self.headers.get('X-Access-Token', '')) or (cookie and valid(unquote(cookie.value)))):
-                if path == '/live':
-                    return self.send_content(401, '<!doctype html><meta charset="utf-8"><title>实时对表</title>'
-                                             '<form action="/live" method="get"><label>请输入有效访问口令 '
-                                             '<input type="password" name="token" required></label><button>进入大屏</button></form>',
-                                             'text/html; charset=utf-8')
-                return self.send_content(401, {'error': '请输入有效访问口令'})
+        html = "text/html" in self.headers.get("Accept", "").lower()
+        if path == "/live/login":
+            return self.login_page() if token else self.redirect("/live")
+        if path == "/live/logout":
+            return self.method_denied()
+        root_nav = proxy and path == "/" and html
+        if live_only and not root_nav and not golden and path not in (
+                "/live", "/live.css", "/live.js", "/api/live-board", "/api/live-board/stream", "/api/stock-chart"):
+            return self.send_content(403, {"error": "仅允许访问实时对表"})
+        session = bool(token and self.session_valid())
+        if token and (live_only or path.startswith(("/live", "/api/live-board"))):
+            if path == "/live" and hmac.compare_digest(value("token").encode(), token.encode()):
+                return self.redirect("/live", login=True, status=302)
+            if not session and not hmac.compare_digest(self.headers.get("X-Access-Token", "").encode(), token.encode()):
+                if html and (path == "/live" or root_nav):
+                    return self.redirect("/live/login?next=/live")
+                return self.send_content(401, {"error": "请输入有效访问口令"})
+        if root_nav:
+            return self.redirect("/live")
         app = self.server.dashboard
         try:
             if path == '/api/stock-chart':
                 return self.send_content(200, app.stock_chart(value('code'), value('day') or None, value('ref') == '1'))
             if path == '/api/live-board/stream':
+                if self.command == "HEAD":
+                    return self.send_content(200, "", "text/event-stream")
                 return self.stream_board(value('day') or None)
             if path == '/api/live-board':
                 codes = [c for c in value('codes').split(',') if c][:26]
@@ -1487,14 +1585,24 @@ class Handler(BaseHTTPRequestHandler):
             file = safe_file(STATIC.resolve(), allowed[path])
             if not file:
                 return self.send_content(404, {"error": "页面不存在"})
-            return self.send_content(200, file.read_bytes(), (mimetypes.guess_type(str(file))[0] or "text/plain") + "; charset=utf-8")
+            body = file.read_bytes()
+            if path == "/live":
+                if live_only:
+                    body = body.replace(b'id="legacy"', b'id="legacy" hidden')
+                if session:
+                    body = body.replace(b'id="logout" hidden', b'id="logout"')
+            return self.send_content(200, body, (mimetypes.guess_type(str(file))[0] or "text/plain") + "; charset=utf-8")
         except ValueError:
             return self.send_content(400, {"error": "日期或参数无效，请使用 YYYY-MM-DD"})
         except (OSError, sqlite3.Error, KeyError, TypeError):
             return self.send_content(503, {"error": "暂时无法读取本地数据，请检查运行目录后重试"})
 
-    def do_POST(self):
+    do_HEAD = do_GET
+
+    def method_denied(self):
         self.send_content(405, {"error": "工作台仅支持只读操作"})
+
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_TRACE = do_CONNECT = method_denied
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -1509,6 +1617,8 @@ class DashboardServer(ThreadingHTTPServer):
 
 def make_server(root, port=8765, host="127.0.0.1", access_token=None, trusted_proxy=None):
     server = DashboardServer((host, port), Handler)
+    server.failures = {}
+    server.login_lock = threading.Lock()
     server._sse_stop = threading.Event()
     server._sse_lock = threading.Lock()
     server._sse_clients = 0

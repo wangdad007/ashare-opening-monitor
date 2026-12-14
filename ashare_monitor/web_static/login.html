@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>登录 · 米筐行情</title>
+<style>
+:root{color-scheme:light dark;--bg:#eff4fb;--paper:white;--ink:#13243c;--line:#ccd7e7;--error:#ba2236}
+@media(prefers-color-scheme:dark){:root{--bg:#0b111c;--paper:#121e2e;--ink:#edf3ff;--line:#40506a;--error:#ff8894}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;min-height:100dvh;padding:24px}
+form{width:min(100%,380px);background:var(--paper);border:1px solid var(--line);border-radius:20px;padding:28px;box-shadow:0 16px 48px #142b5610}
+h1{margin:0 0 24px;font-size:23px}label{display:block;font-size:15px}
+input[type=password],button{width:100%;font-size:16px;border:1px solid var(--line);border-radius:10px;padding:13px;margin-top:8px}
+input[type=checkbox]{accent-color:#235ed4;width:18px;height:18px;vertical-align:middle;margin:0 8px 0 0}
+button{margin-top:22px;background:#205bd5;color:white;font-weight:600;border:none;cursor:pointer}
+p{font-size:14px;color:var(--error);margin:12px 0}
+</style>
+<form method="POST" action="/live/login">
+<h1>登录米筐行情</h1>
+<label>访问口令<input type="password" name="passcode" autocomplete="current-password" required></label>
+<p role="alert"><!--error--></p>
+<label><input type="checkbox" name="remember" checked>记住登录状态（30 天）</label>
+<button>进入行情</button>
+</form></html>

@@ -1,0 +1,41 @@
+# Include in http {}. Replace placeholders, restrict upstream access to this
+# proxy, and set WEB_TRUSTED_PROXY=1 and a strong WEB_ACCESS_TOKEN on web.
+# Verify the token is configured before removing Basic Auth.
+limit_req_zone $binary_remote_addr zone=live_login:10m rate=6r/m;
+server {
+    listen <HTTPS_PORT> ssl http2;
+    server_name <PUBLIC_HOST>;
+    ssl_certificate <CERTIFICATE_PATH>;
+    ssl_certificate_key <PRIVATE_KEY_PATH>;
+    auth_basic off;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    # Avoid recording legacy token query strings.
+    access_log off;
+
+    location = /live/login {
+        limit_except GET HEAD POST { deny all; }
+        limit_req zone=live_login burst=10 nodelay;
+        limit_req_status 429;
+        client_max_body_size 4k;
+        proxy_pass http://<WEB_UPSTREAM>;
+    }
+    location = /live/logout {
+        limit_except GET HEAD POST { deny all; }
+        limit_req zone=live_login burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://<WEB_UPSTREAM>;
+    }
+    location = /api/live-board/stream {
+        limit_except GET HEAD { deny all; }
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_pass http://<WEB_UPSTREAM>;
+    }
+    location / {
+        limit_except GET HEAD { deny all; }
+        proxy_pass http://<WEB_UPSTREAM>;
+    }
+}

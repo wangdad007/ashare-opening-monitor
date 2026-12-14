@@ -44,19 +44,27 @@ def exchange_time(value):
     return _time(value if type(value) is datetime else str(value)) if value is not None else None
 
 
-def _depth(row, side):
-    prefix = side[0]
-    levels = next((row[k] for k in (side+'_vols', side+'_vol')
+def _levels(row, side, volume=False):
+    field = side + ('_vol' if volume else '')
+    levels = next((row[k] for k in (field+'s', field)
                    if isinstance(row.get(k), (list, tuple)) and len(row[k])), ())
     values = []
     for i in range(5):
-        raw = row.get(f'{prefix}{i+1}_v')
+        raw = row.get(f'{side[0]}{i+1}' + ('_v' if volume else ''))
         if raw is None and i < len(levels):
             raw = levels[i]
         value = numeric(raw)
-        if isinstance(raw, bool) or value is None or value < 0:
-            return None
-        values.append(value)
+        values.append(value if not isinstance(raw, bool) and value is not None and value >= 0 else None)
+    return tuple(values)
+
+
+def _depth(row, side):
+    return _depth_sum(_levels(row, side, True))
+
+
+def _depth_sum(values):
+    if None in values:
+        return None
     total = sum(values)
     return total if math.isfinite(total) else None
 
@@ -88,11 +96,13 @@ def quote_from_row(row, received_at=None, *, keep_invalid_reference=False):
     amount = numeric(row.get('total_turnover'))
     if amount is None:
         amount = numeric(row.get('amount'))
+    bids, asks = _levels(row, "bid", True), _levels(row, "ask", True)
     return QuoteTick(code, tick_time.astimezone(TZ), price, preclose, amount, numeric(row.get('volume')),
                      numeric(row.get('limit_up', row.get('upper_limit'))), virtual, volume, received_at,
                      open_price=numeric(raw.get('open')), limit_down=numeric(raw.get('limit_down', raw.get('lower_limit'))),
                      b1=numeric(raw.get('b1')), b1_v=numeric(raw.get('b1_v')),
                      high=numeric(raw.get('high')), low=numeric(raw.get('low')),
                      a1=numeric(raw.get('a1')), a1_v=numeric(raw.get('a1_v')),
-                     bid_vol_sum=_depth(row, 'bid'), ask_vol_sum=_depth(row, 'ask'),
+                     bid_vol_sum=_depth_sum(bids), ask_vol_sum=_depth_sum(asks),
+                     order_book=tuple(zip(_levels(row, "bid"), bids, _levels(row, "ask"), asks)),
                      trading_phase_code=row.get('trading_phase_code'))

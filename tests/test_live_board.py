@@ -837,3 +837,28 @@ def test_legacy_volume_basis_is_unknown(tmp_path):
     save_static(path, DAY, {CODE: dict(avg_5d_vol=500, close_5d_ago=8)})
     meta = load_static(path, DAY)['stocks'][CODE]
     assert meta == dict(avg_5d_vol=None, volume_basis='unavailable', close_5d_ago=8)
+
+
+def test_chart_depth_and_surge_are_bounded_and_whitelisted(db, tmp_path, folder):
+    from ashare_monitor.surge_rq import quote_from_row
+
+    tracker = LiveBoardTracker(db)
+    for i in range(65):
+        dt = START + timedelta(seconds=i*3)
+        quote = quote_from_row(dict(order_book_id=CODE, datetime=dt, last=10+i*.01, prev_close=10,
+                                    bids=[10, 9, 8, 7, 6], bid_vols=[1, 2, 3, 4, 5],
+                                    asks=[11, 12, 13, 14, 15], ask_vols=[10, 20, 30, 40, 50]))
+        tracker.ingest([quote], dt)
+    snapshot = tracker.build_snapshot()
+    snapshot['stocks'][0]['book'][0].update(bid_volume='invalid', internal='private')
+    snapshot['surge_history'][CODE][0].update(internal='private')
+    (folder/'live_board.json').write_text(json.dumps(snapshot))
+    app = Dashboard(tmp_path)
+    chart = app.stock_chart(CODE, DAY, False)
+    assert len(chart['book']) == 5 and chart['book'][0]['bid_volume'] is None
+    assert chart['book'][-1] == dict(b1=6, bid_volume=5, a1=15, ask_volume=50)
+    assert len(chart['surge']) == 60
+    assert chart['surge'][-1]['speed_3s_pct'] == pytest.approx(.01/10.63*100)
+    assert 'private' not in json.dumps(chart)
+    public = app.live_board(DAY)['live_board']
+    assert 'surge_history' not in public and 'book' not in public['stocks'][0]

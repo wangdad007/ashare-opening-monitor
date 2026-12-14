@@ -154,6 +154,7 @@ class LiveBoardTracker:
             del self.statutory_benchmarks[code]
         for code in self.latest.keys() - accepted - BOARD_INDICES.keys():
             del self.latest[code]
+            self.spark.pop(code, None)
             self.history.pop(code, None)
             self.long_history.pop(code, None)
             self.first.pop(code, None)
@@ -279,6 +280,10 @@ class LiveBoardTracker:
                 self.index_tape.appendleft(row.copy())
             else:
                 self._stock(q, row, dt.timestamp())
+                row['book'] = [dict(b1=b, bid_volume=bv, a1=a, ask_volume=av)
+                               for b, bv, a, av in q.order_book or [(q.b1, q.b1_v, q.a1, q.a1_v)]]
+                if row['speed_3s_pct'] is not None:
+                    self.spark[code].append(dict(t=t, speed_3s_pct=row['speed_3s_pct']))
             self.latest[code] = row
         stamp = received_at.timestamp()
         if samples and (mode == 'preview' or not self.latency_series or stamp - self._last_series_ts > 2.5):
@@ -323,6 +328,8 @@ class LiveBoardTracker:
                     indices=indices, index_tape=sorted(self.index_tape, key=lambda r: r['tick_time'], reverse=True),
                     counts=counts, stocks=stocks, rankings=rankings)
 
+        # Keep per-stock history out of rankings and the broadcast payload.
+        board['surge_history'] = {r['code']: list(self.spark[r['code']]) for r in stocks}
         ctx = self.anomaly_context or {}
         anchors = ctx.get('precomputed') or self.anomaly_anchors
         if anchors and anchors.day == self.day and not board['is_demo']:

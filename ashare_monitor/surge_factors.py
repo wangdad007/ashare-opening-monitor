@@ -70,6 +70,12 @@ class QuoteTick:
     a1_v: float | None = None
     bid_vol_sum: float | None = None
     ask_vol_sum: float | None = None
+    order_book: tuple = ()
+
+    def __post_init__(self):
+        # JSON caches round-trip tuples as lists. Keep frozen ticks immutable.
+        if isinstance(self.order_book, list):
+            object.__setattr__(self, 'order_book', tuple(map(tuple, self.order_book)))
 
     @property
     def gain_pct(self):

@@ -1,17 +1,20 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>米筐行情</title>
 <link rel="stylesheet" href="/live.css"><script defer src="/live.js"></script>
 </head>
 <body>
 <header>
 <h1><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#225bda"/><path d="M4 18h6l4-10 5 16 4-10h5" fill="none" stroke="white" stroke-width="2.4"/></svg>米筐行情</h1>
-<span id="state">正在读取</span><nav><button id="listView" class="active">行情终端</button><button id="slaView">延迟验收与黄金窗</button></nav>
-<div class="time">北京 <b id="clock">--:--:--.-</b><div id="age"></div></div>
+<span id="state">正在读取</span><nav><button id="listView" class="active">行情<span class="desktop">终端</span></button><button id="slaView"><span class="desktop">延迟</span>验收<span class="desktop">与黄金窗</span></button></nav>
+<button class="mobile" id="find">搜索</button><button id="theme">暗色</button>
+<button class="mobile" id="more" aria-expanded="false" aria-controls="options">更多</button>
+<div id="options"><div class="time">北京 <b id="clock">--:--:--.-</b><div id="age"></div></div>
 <div class="tools"><select id="day" aria-label="日期"></select><select id="rate" aria-label="刷新频率"><option value="sse" selected>实时推送 (SSE)</option><option value="0.5">0.5秒</option><option value="1">1秒</option><option value="3">3秒</option><option value="0">暂停</option></select>
-<button id="theme">暗色</button><a href="/">返回旧工作台 ↗</a></div>
+<button class="mobile" id="reload">立即刷新</button><a id="legacy" href="/">返回旧工作台 ↗</a>
+<form id="logout" hidden action="/live/logout" method="POST"><button>退出登录</button></form></div></div>
 </header>
 <div id="banner" hidden></div>
 <div id="classic">
@@ -24,11 +27,16 @@
 <div id="grid" tabindex="0"><table><thead><tr id="columns"></tr></thead><tbody id="quotes"></tbody></table></div>
 </div>
 <div id="detail">
+<nav class="mobile" id="stockNav"><button id="back">← 返回</button><strong id="stockTitle"></strong>
+<button id="prev" aria-label="上一只">‹</button><button id="next" aria-label="下一只">›</button><button id="pin"></button></nav>
 <div id="ticker"></div><div id="risk" hidden></div>
 <div class="panel"><div class="strip"><strong>分时</strong><label id="lineSwitch" hidden><input type="checkbox" class="redline">异动红线</label><small id="minSource"></small></div><div id="intraday" class="graph"></div></div>
 <div class="panel"><div class="strip"><nav id="period"></nav><span class="legend"><b>MA5</b> <b>MA10</b> <b>MA20</b></span><small id="barSource"></small></div><div id="candles" class="graph"></div></div>
 <div class="panel" id="linked"><div class="strip"><strong id="related"></strong><nav id="relMode"></nav><small id="relSource"></small></div><div class="graph" id="relPlot"></div></div>
+<div class="panel" id="surgePanel"><div class="strip"><strong>3 秒涨速</strong><small id="speedValue"></small></div><div class="graph" id="surge"></div></div>
+<div id="depth" class="mobile"></div>
 </div></div>
+<dialog id="large" aria-label="图表大图"><button id="closeLarge" aria-label="关闭大图">×</button></dialog>
 <main hidden>
 <section class="sla">
 <div><div class="line"><h2>推送延迟 <small>秒</small></h2><span id="sample"></span></div><div id="plot"></div></div>

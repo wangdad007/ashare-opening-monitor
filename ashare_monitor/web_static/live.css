@@ -134,7 +134,6 @@ main{flex:1;overflow:auto;margin:0 auto;padding:12px 0;grid-auto-rows:max-conten
 .flash.up{--flash:var(--up)}.flash.down{--flash:var(--down)}
 @media(max-width:1380px){header{gap:5px;padding:0 6px}header h1{font-size:14px}header nav button{font-size:11px}#bottom{gap:5px;padding:0 6px}#bottom button{padding:0 4px;font-size:11px}#filters nav button{padding:0 5px;font-size:12px}}
 @media(max-width:1150px){header{height:auto;flex-wrap:wrap;padding:4px}#filters{flex-wrap:wrap;padding-bottom:3px;gap:3px}#filters input{margin:0}#bottom{flex-wrap:wrap;height:auto;padding:4px}#indexBar{overflow:auto;flex-basis:100%}}
-@media(max-width:760px){#classic{display:flex;overflow:auto;flex-direction:column}#market{flex:none;height:53vh}#detail{flex:none;height:790px;border-left:0}#filters nav{overflow:auto}header nav{order:3;overflow:auto}header h1{font-size:12px}header .tools{overflow:auto}}
 #ticker .missing{color:var(--muted);font-size:11px;}body:has(#classic:not([hidden])) #banner:not([hidden]){font-size:11px;padding:3px 12px}
 
 /* Mainboard radar */
@@ -188,3 +187,98 @@ main{flex:1;overflow:auto;margin:0 auto;padding:12px 0;grid-auto-rows:max-conten
 }
 #grid.radar [data-tier]{display:block;cursor:pointer;margin:2px 0}
 #grid.radar [data-tier]:hover .riskPill{outline:1px solid currentColor}
+
+.mobile{display:none}
+#options{display:contents}
+header #theme{order:2}
+#large{width:94vw;height:86dvh;padding:10px;overflow:hidden}
+#large [data-act="expand"]{display:none}
+#large .panel{height:100%;border:0}
+#large .strip,#large .zoom{padding-right:44px}
+#closeLarge{position:absolute;right:10px;top:8px;width:32px;height:30px;padding:0;font-size:19px;z-index:2}
+.zoom{display:flex;align-items:center;gap:4px;justify-content:flex-end;margin:2px 0}
+.zoom small{font:11px ui-monospace,monospace;min-width:45px;text-align:center}
+#classic .zoom button,.zoom button{font-size:14px;padding:0 6px;min-width:27px;height:23px}
+.zoom button:disabled,#stockNav button:disabled{opacity:.45;cursor:default}
+.graph{touch-action:pan-y;user-select:none}
+.zoomed svg{cursor:grab}
+.zoomed:active svg{cursor:grabbing}
+.panel{flex-basis:183px}
+@media(max-width:768px){
+  .desktop,header h1,#options,#quality,#cn,#detail,#filters #search,#radarBar>:not(nav),#grid.radar thead{display:none}
+  .mobile{display:block}
+  body{height:100vh;height:100dvh;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+  header{height:46px;gap:5px;padding:0 10px;flex-wrap:nowrap;overflow:visible;z-index:6}
+  header nav{margin-right:auto;background:var(--bg);border-radius:9px;padding:2px}
+  header nav button{height:30px;min-width:48px}
+  header nav button.active{background:var(--paper);box-shadow:0 1px 4px #14264e20;border-radius:7px!important}
+  header #more{order:3}
+  header button{min-height:32px;min-width:40px}
+  #state{font-size:0;padding:0;background:none;color:var(--warn)}
+  #state:before{font-size:15px}
+  #state.fresh{color:var(--down)}
+  #options.open{position:absolute;top:100%;right:8px;display:grid;gap:12px;width:min(300px,94vw);padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--paper);box-shadow:0 12px 36px #08152c33;max-height:75dvh;overflow:auto}
+  header .tools{display:grid;grid-template-columns:1fr 1fr;gap:8px;text-align:center}
+  header .tools :is(select,button){width:100%;min-width:0;height:40px;font-size:14px}
+  .time{display:block;text-align:left}
+  #banner:not([hidden]){white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-size:11px;padding:3px 10px;flex:none}
+  #classic{display:flex;overflow:hidden}
+  #market{flex:1}
+  #filters{display:flex;flex-wrap:wrap;gap:4px 8px;padding:2px 10px 5px;overflow:hidden}
+  #filters #groups,#radarTabs{position:relative;display:flex;flex:0 0 100%;overflow-x:auto;flex-wrap:nowrap;gap:4px;scrollbar-width:none}
+  #filters #groups button,#classic #radarTabs button{flex:none;border-radius:16px!important;height:32px;font-size:13px;padding:0 10px;box-shadow:none}
+  #groups .active,#classic #radarTabs .active{background:#245dd4;color:white}
+  #filters #speed{height:32px;max-width:43%}
+  #filters #coverage{margin-left:auto}
+  #filters.searching #search{display:block;flex:1;min-width:0;font-size:16px;height:32px}
+  #radarBar{padding:3px 8px}
+  #grid{overscroll-behavior:contain}
+  #grid:not(.radar) :is(td,th):nth-child(n+2){left:auto;min-width:72px;width:auto;max-width:none;text-align:right;box-shadow:none;padding:4px 6px}
+  #grid:not(.radar) td:nth-child(n+2){position:static}
+  #grid:not(.radar) th:nth-child(n+2){z-index:2}
+  #grid:not(.radar) :is(td,th):first-child{width:136px;min-width:136px;max-width:136px;box-shadow:4px 0 8px #14284912;padding-left:11px}
+  #grid:not(.radar) td{height:54px;font-size:15px;font-weight:600}
+  .identity,.cardHead,.tiers{display:flex;align-items:center}
+  .identity b,.cardHead strong{font-size:15px;color:var(--ink)}
+  .identity>div,.identity b,#stockTitle{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .identity small,#stockTitle small{display:block;font-size:11px;font-weight:400}
+  #grid .star{font-size:20px;min-height:40px;padding-right:6px}
+  #grid.radar tbody tr{display:block;border-bottom:5px solid var(--bg)}
+  #grid.radar tbody tr td:nth-child(n){display:block;position:static;width:100%;height:auto;text-align:left;padding:6px 13px 12px;font-size:12px;line-height:1.6}
+  .cardHead{gap:5px;color:var(--muted)}
+  .cardHead b{margin-left:auto;font-size:14px}
+  .tiers{gap:4px;flex-wrap:wrap;margin-bottom:6px}
+  #grid.radar [data-tier] .riskPill,#risk [data-tier] .riskPill{padding:5px 7px;font-size:12px;display:inline-block}
+  .cardStats{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;color:var(--muted);font-size:12px}
+  .cardStats b{display:block;font-size:14px;color:var(--ink)}
+  .stockOpen :is(header,#market,#banner){display:none}
+  .stockOpen #detail{display:flex;flex:1;border:0;overscroll-behavior:contain}
+  #stockNav{display:flex;position:sticky;top:0;z-index:4;flex:none;padding:2px 6px;background:var(--paper);border-bottom:1px solid var(--line)}
+  #stockTitle{flex:1;text-align:center;line-height:1.25}
+  #classic #stockNav button{min-width:44px;height:44px;color:var(--blue);font-size:14px}
+  #classic #stockNav :is(#prev,#next){font-size:24px}
+  #ticker>div:first-child{justify-content:flex-start}
+  #ticker :is(strong,button){display:none}
+  #ticker .last{font-size:30px}
+  #ticker .meta{white-space:normal}
+  #risk{padding:9px 12px;gap:6px 10px;font-size:12px;line-height:19px}
+  #risk small{font-size:11px}
+  .panel,#linked{flex:0 0 285px;padding:8px 12px}
+  #classic .strip button,.strip button{min-height:34px}
+  #classic .zoom button,.zoom button{min-width:42px;height:38px;font-size:16px}
+  .zoom{justify-content:space-between}
+  #depth{padding:12px 14px 22px;border-top:1px solid var(--line)}
+  .book{margin:10px 0;display:grid;grid-template-columns:repeat(2,auto 1fr 1.5fr);gap:7px 4px;text-align:right;font-size:12px}
+  .book span{color:var(--muted)}
+  #bottom{height:38px;padding:0 10px;flex-wrap:nowrap;overflow:hidden}
+  #indexBar{flex:1;overflow:auto;scrollbar-width:none}
+  #bottom button{flex:0 0 50%;height:36px;font-size:12px;padding:0 3px;scroll-snap-align:start}
+  #indexBar{scroll-snap-type:x mandatory}
+  main{min-width:0;min-height:0;gap:10px;padding:8px 0;overflow-x:hidden}
+  main .sla,.pair,#indices{grid-template-columns:100%;gap:10px}
+  .sla>div,.pair>div{min-width:0;overflow-wrap:anywhere}
+  #metrics{grid-template-columns:1fr 1fr}
+  #breadth{overflow-x:auto}
+  #wins{gap:2px}
+  #wins button{padding:6px}
+}
