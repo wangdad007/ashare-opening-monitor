@@ -1,6 +1,6 @@
 """2026 Main Board anomaly calculations. Intraday hits are not EOD determinations."""
 from bisect import bisect_left
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 import re
@@ -274,6 +274,33 @@ def _last_unknown(history, ordinal):
     return history.unknown[i-1] if i else -1
 
 
+def _price_window_fits(ordinal, start, valid_days, width):
+    """Both the market calendar span and the number of eligible bars are inclusive."""
+    return 1 <= valid_days <= width and 0 <= ordinal - start < width
+
+
+def _price_floors(state):
+    return (('A1', state.ord_reset_day), ('S2', state.sev_reset_day), ('S3', state.s3_reset_day))
+
+
+def _roll_price_anchors(a, price, index, rank, day, next_day, hits):
+    state = AnomalyState(a.code, a1_plus_days=list(a.s1_plus_prior), a1_minus_days=list(a.s1_minus_prior))
+    # Only the presence of a new floor matters here. Never publish a made-up session.
+    apply_daily_resets(state, day, next_day or 'pending', hits)
+    rolled = {}
+    for group, floor in _price_floors(state):
+        attr = group.lower() + '_anchors'
+        width = PRICE_RULES[group + '+'][0]
+        rolled[attr] = (Window(next_day, 1., index, 1),) + tuple(
+            Window(w.start_day, w.f_hist*(price/a.pre_close), w.i_prev, w.valid_days_in_window+1)
+            for w in getattr(a, attr) if not floor and _price_window_fits(
+                rank[day]+1, rank[w.start_day], w.valid_days_in_window+1, width))
+    rolled_anchor = replace(a, **rolled, pre_close=price, upper_limit=float(calc_limit_up_price(price)),
+                            lower_limit=float(calc_limit_down_price(price)),
+                            price_ratios=((price, a.pre_close),)+a.price_ratios)
+    return rolled_anchor, state
+
+
 def _windows(history, i, day, ordinal, index_pre, floor, width):
     if day < floor:
         return ()
@@ -282,7 +309,8 @@ def _windows(history, i, day, ordinal, index_pre, floor, width):
     missing = _last_unknown(history, ordinal)
     for j in range(i - 1, max(-1, i - width), -1):
         d = history.days[j]
-        if d < floor or history.ranks[j] <= missing or ordinal - history.ranks[j] >= width:
+        if d < floor or history.ranks[j] <= missing or not _price_window_fits(
+                ordinal, history.ranks[j], i - j + 1, width):
             break
         product *= history.factors[j]
         result.append(Window(d, product, history.index_pres[j], i - j + 1))
@@ -356,9 +384,8 @@ def replay_stock_state(stock, day, rank, index_daily, official_notices=(), *, hi
         if rules is None:
             i, r = loc[d], rank[d]
             rules = {}
-            for width, floor, group in ((3, state.ord_reset_day, 'A1'),
-                                        (10, state.sev_reset_day, 'S2'),
-                                        (30, state.s3_reset_day, 'S3')):
+            for group, floor in _price_floors(state):
+                width = PRICE_RULES[group + '+'][0]
                 for w in _windows(history, i, d, r, history.index_pres[i], floor, width):
                     deviation = (history.factors[i] * w.f_hist - history.index_closes[i] / w.i_prev) * 100
                     for rule, (_, threshold) in PRICE_RULES.items():
@@ -419,9 +446,9 @@ def precompute_market_anchors(snapshot, day=None, *, states=None, official_notic
             state = AnomalyState(**{'code': code, 's3_reset_day': state.get('sev_reset_day', ''), **state})
         i, r = len(history.days), rank[day]
         ip = index_pres[benchmark]
-        ordinary = _windows(history, i, day, r, ip, state.ord_reset_day, 3)
-        long = _windows(history, i, day, r, ip, state.s3_reset_day, 30)
-        short = _windows(history, i, day, r, ip, state.sev_reset_day, 10)
+        ordinary = _windows(history, i, day, r, ip, state.ord_reset_day, PRICE_RULES['A1+'][0])
+        long = _windows(history, i, day, r, ip, state.s3_reset_day, PRICE_RULES['S3+'][0])
+        short = _windows(history, i, day, r, ip, state.sev_reset_day, PRICE_RULES['S2+'][0])
         up = quote.get('upper_limit') or float(calc_limit_up_price(pre))
         down = quote.get('lower_limit') or float(calc_limit_down_price(pre))
         result.stocks[code] = StockAnchor(code, benchmark, pre, up, down,

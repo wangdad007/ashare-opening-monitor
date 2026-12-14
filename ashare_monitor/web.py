@@ -1,5 +1,9 @@
 """Read-only, loopback-only UI for the existing monitor. No Store migrations or jobs."""
 import argparse
+import gzip
+import zlib
+import hmac
+from http.cookies import CookieError, SimpleCookie
 from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -10,15 +14,28 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+from random import Random
+import select
 import sqlite3
+import threading
 from statistics import mean
 import subprocess
 import sys
 import time
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from .anomaly_radar import COMPACT, attach_radar, evaluate_anomaly_radar, load_anchors, load_anomaly_watchlists
 from .common import DataError
+from .board_static import load_static
+from .live_board import BOARD_INDICES, LATENCY, QUOTA, WINDOWS
+from .surge_factors import INDEX_NAMES, numeric
 from .calendar import exchange_calendar
+from .monster_db import MonsterDB
+from .ref_quotes import fetch_public_reference_quotes, to_tencent_symbol
+
+from .ref_quotes import fetch_public_minute_chart as _fetch_minute, fetch_public_kline_chart as _fetch_kline, normalize_bar
+
+_fetch_reference = fetch_public_reference_quotes
 
 TZ = timezone(timedelta(hours=8))
 STATIC = Path(__file__).with_name("web_static")
@@ -124,7 +141,10 @@ def safe_archive_text(value):
     if not isinstance(value, str):
         return value
     # These persisted fields may include filesystem errors. Do not surface paths.
-    return re.sub(r"(?<![\w/])(?:[A-Za-z]:[\\/]|/)[^\s<>\"'，；：]+", "[本地路径已隐藏]", redact(value))
+    path = (r"(?:(?<![\w/])(?:[A-Za-z]:[\\/]|/)|"
+            r"(?<=[一-鿿])/(?=(?:Users|opt|home|etc|tmp|var|root|usr|app|private|mnt|srv)/))"
+            r"[^\s<>\"'，；：]+")
+    return re.sub(path, "[本地路径已隐藏]", redact(value))
 
 
 def synthetic_report(mode, provider, phase):
@@ -157,12 +177,553 @@ def default_runtime():
     return installed if (installed / "config.live.json").is_file() else PROJECT
 
 
+GOLDEN_IDS = ('0925', '0932', '1301', '1431')
+GOLDEN_ROUTE = re.compile(r'/preview/golden/([0-9]{4}-[0-9]{2}-[0-9]{2})/(0925|0932|1301|1431)')
+TICK_FIELDS = 'code bare_code name price pre_close open_price change_pts gain_pct amount volume high low b1 a1 tick_time received_at lag_ms'.split()
+STOCK_FIELDS = TICK_FIELDS + 'is_margin weibi_pct now_vol_lots now_vol_dir total_vol_lots amplitude_pct open_gain_pct turnover_pct vol_ratio float_shares total_shares float_mv total_mv gain_5d_pct board_tag speed_3s_pct speed_1m_pct speed_5m_pct seal_amount limit_up limit_down is_limit_up is_limit_down identity sector role is_sanbanzu sanbanzu_tier is_v4'.split()
+STOCK_FIELDS += ['anomaly_'+k for k in COMPACT]
+
+
+def _live_number(value):
+    # Reject booleans, numeric strings and integers that overflow a JS Number.
+    if type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max:
+        return value
+    return None
+
+
+def public_values(obj):
+    if isinstance(obj, dict):
+        return {k: _live_number(v) if k in LIVE_NUMBERS else public_values(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [public_values(v) for v in obj]
+    if isinstance(obj, str):
+        obj = re.sub(r'(?i)bearer\s+\S+', '[已隐藏]', obj)
+        return safe_archive_text(obj)
+    return finite(obj)
+
+
+RADAR_COUNTS = 'today_severe_count tomorrow_severe_count multi_anomaly_count hot_count key_monitoring_count recent_severe_count alert_stock_count'.split()
+MONITOR_FIELDS = 'code name bare_code std_code start_date end_date reason status day_index window_day_label remaining_days'.split()
+RISK_FIELDS = """
+    code std_code bare_code name sector reason price pre_close upper_limit lower_limit current_gain_pct gain_pct
+    end_day tick_time estimated stock_estimated benchmark_estimated benchmark_stale s1_count s1_day
+    s1_days_to_expire days_to_expire is_resumption_10d resumption_day badge level badge_tone streak_label
+    today_a1_space_pct a1_trigger_price a1_safe_price a1_triggered window_day_label days_to_roll_off
+    rule rule_label window_days window_limit start_day today_triggered downward_hit trigger_price safe_price
+    deviation_pct trigger_gain_pct safe_gain_pct distance_to_trigger_pct today_space_pct limit_up_triggers
+    valid_days_in_window a1_start_day a1_window_days tomorrow_rule tomorrow_rule_label tomorrow_window_days
+    tomorrow_window_limit tomorrow_safe_gain_pct tomorrow_deviation_pct
+    tomorrow_start_day tomorrow_trigger_price tomorrow_safe_price tomorrow_trigger_gain_pct tomorrow_limit_up_triggers
+    tomorrow_space_pct tomorrow_day tomorrow_scenario tomorrow_upper_limit tomorrow_pre_close
+""".split()
+LIVE_NUMBERS = set(QUOTA) | set(LATENCY) | set(LATENCY.values()) | set(RADAR_COUNTS) | set("""
+    schema_version subscribed_count frames tracked_stocks up down flat limit_up limit_down total strong_up
+    big_drop trigger_count price pre_close open_price change_pts gain_pct amount volume high low b1 a1 lag_ms
+    avg_price bar_vol weibi_pct now_vol_lots total_vol_lots amplitude_pct open_gain_pct turnover_pct vol_ratio
+    float_shares total_shares float_mv total_mv gain_5d_pct speed_3s_pct speed_1m_pct speed_5m_pct seal_amount
+    anomaly_trigger_price anomaly_safe_price anomaly_today_space_pct anomaly_tomorrow_space_pct
+    move_pct window_money total_amount universe synced_days states day_index remaining_days pct
+    upper_limit lower_limit current_gain_pct s1_count s1_day s1_days_to_expire days_to_expire resumption_day
+    today_a1_space_pct a1_trigger_price a1_safe_price days_to_roll_off window_days window_limit trigger_price
+    safe_price deviation_pct trigger_gain_pct safe_gain_pct distance_to_trigger_pct today_space_pct
+    tomorrow_window_limit tomorrow_safe_gain_pct tomorrow_deviation_pct
+    valid_days_in_window a1_window_days tomorrow_window_days tomorrow_trigger_price tomorrow_safe_price
+    tomorrow_trigger_gain_pct tomorrow_space_pct tomorrow_upper_limit tomorrow_pre_close index_change_pct
+    ws_frames ws_silent_signals requested_count accepted_count
+""".split())
+
+
+def _scalars(row, fields):
+    return {k: v for k, v in pick(row, fields).items() if v is not None}
+
+
+def _risk_row(row):
+    if not isinstance(row, dict):
+        return None
+    result = _scalars(row, RISK_FIELDS)
+    for key in ('downward_rules', 'tomorrow_assumed_reset'):
+        result[key] = strings(row.get(key))
+    for key in ('scenarios', 'tomorrow_scenarios'):
+        result[key] = pick_rows(row.get(key), SCENARIO_FIELDS)
+    if isinstance(row.get('monitoring'), dict):
+        result['monitoring'] = _scalars(row['monitoring'], MONITOR_FIELDS)
+    return result
+
+
+def _radar_fields(obj):
+    def risks(rows):
+        return [_risk_row(r) for r in list_items(rows) if isinstance(r, dict)]
+
+    def keyed(key, project):
+        rows = obj.get(key)
+        if not isinstance(rows, dict):
+            return {}
+        return {code: project(row) for code, row in rows.items()
+                if isinstance(code, str) and re.fullmatch(r'[0-9]{6}\.(?:XSHG|XSHE|SH|SZ)', code)
+                and isinstance(row, dict)}
+
+    result = _scalars(obj, 'schema_version day is_demo updated_at rules_version universe'.split())
+    result['summary'] = _scalars(obj.get('summary'), RADAR_COUNTS)
+    result['notice_status'] = _scalars(obj.get('notice_status'), ('synced_days', 'latest_date', 'states'))
+    marks = 'code name pre_close price tick_time gain_pct estimated stale status'.split()
+    result['benchmarks'] = keyed('benchmarks', lambda r: _scalars(r, marks))
+    result['unavailable'] = keyed('unavailable', lambda r: _scalars(r, ('status', 'tick_time')))
+    result['by_code'] = keyed('by_code', _risk_row)
+    for key in ('today_severe', 'tomorrow_severe', 'hot_deviations'):
+        result[key] = risks(obj.get(key))
+    multi = obj.get('multi_anomaly')
+    multi = multi if isinstance(multi, dict) else {}
+    result['multi_anomaly'] = {k: risks(multi.get(k)) for k in ('resumption_10d', 's1_multi', 'near_s2')}
+    result['key_monitoring'] = pick_rows(obj.get('key_monitoring'), MONITOR_FIELDS)
+    result['recent_severe'] = pick_rows(obj.get('recent_severe'), 'code std_code bare_code name day rule start end pct'.split())
+    return result
+
+
+def public_board(raw):
+    board = pick(raw, 'schema_version day mode is_demo is_cached_baseline cache_label updated_at latest_tick_time tier subscribed_count frames'.split())
+    board['is_demo'] = bool(board['is_demo'] or board['mode'] == 'preview')
+    board['quota'] = pick(raw.get('quota'), QUOTA)
+    board['counts'] = pick(raw.get('counts'), 'tracked_stocks up down flat limit_up limit_down'.split())
+    latency = raw.get('latency')
+    latency = latency if isinstance(latency, dict) else {}
+    board['latency'] = pick(latency, LATENCY)
+    board['latency']['series'] = pick_rows(latency.get('series'), ('t', 'code', 'lag_ms'), 120)
+    board['indices'] = []
+    for card in list_items(raw.get('indices'))[:5]:
+        if isinstance(card, dict):
+            points = pick_rows(card.get('sparkline'), ('t', 'tick_time', 'price', 'gain_pct', 'lag_ms', 'avg_price'), 60)
+            board['indices'].append(dict(pick(card, TICK_FIELDS), sparkline=points,
+                                         minutes=pick_rows(card.get('minutes'), ('t','price','avg_price','bar_vol'), 242)))
+    board['index_tape'] = pick_rows(raw.get('index_tape'), TICK_FIELDS, 80)
+    board['stocks'] = pick_rows(raw.get('stocks'), STOCK_FIELDS)
+    if isinstance(raw.get('anomaly_radar'), dict):
+        board['anomaly_radar'] = _radar_fields(raw['anomaly_radar'])
+    ranks = raw.get('rankings')
+    board['rankings'] = {k: pick_rows(ranks.get(k), STOCK_FIELDS, 25)
+                         for k in (*WINDOWS, 'gain', 'drop')} if isinstance(ranks, dict) else {}
+    return public_values(board)
+
+
+def public_window(raw):
+    report = pick(raw, 'window_id window_title headline subtitle move_label money_label tick_time received_at coverage'.split())
+    report['is_demo'] = bool(raw.get('is_demo') or raw.get('mode') == 'preview' or '演练' in str(report['coverage']) or '演练' in str(raw.get('subject')))
+    report['breadth'] = pick(raw.get('breadth'), 'total up down flat limit_up strong_up limit_down big_drop mood'.split())
+    indices = raw.get('indices')
+    report['indices'] = {c: pick(indices[c], TICK_FIELDS) for c in INDEX_NAMES
+                         if isinstance(indices, dict) and c in indices}
+    for key, alias, limit in [('active_leaders', 'active_leaders', 15), ('limit_up_benchmarks', 'limit_up_leaders', 10),
+                              ('risk_drops', 'risk_warnings', 10), ('sector_cards', 'resonance_cards', 6),
+                              ('sanbanzu', 'sanbanzu_alerts', 10)]:
+        fields = ('sector is_curated source_label trigger_count watch_note'.split() if key == 'sector_cards'
+                  else STOCK_FIELDS + 'move_pct window_money total_amount status note kind fb_tag seats advice is_benchmark'.split())
+        report[key] = pick_rows(raw.get(key, raw.get(alias)), fields, limit)
+    return public_values(report)
+
+
+CACHE_LABELS = {
+    '1431_base': '今日 14:28 尾盘基准实盘缓存',
+    '1301_base': '今日 11:30 上午收盘实盘缓存（13:00 开盘自动切 3 秒逐笔）',
+    '0925': '今日 09:25 竞价实盘缓存',
+}
+
+
+def snapshot_board(day, label, captured, rows, meta):
+    indices, stocks = {}, []
+    for item in rows:
+        if not isinstance(item, dict) or not to_tencent_symbol(item.get('code')):
+            continue
+        code = item['code']
+        row = pick(item, TICK_FIELDS + ['sector'])
+        price, pre = row['price'], row['pre_close']
+        if not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+            continue
+        if item.get('is_virtual_auction') or (row['tick_time'] and not str(row['tick_time']).startswith(day)):
+            continue
+        row['bare_code'] = code[:6]
+        row['received_at'] = row['received_at'] or captured
+        if isinstance(pre, (int, float)) and pre > 0:
+            row.update(change_pts=price-pre, gain_pct=(price-pre)/pre*100)
+        if row['tick_time'] and row['received_at']:
+            try:
+                lag = (datetime.fromisoformat(row['received_at']) - datetime.fromisoformat(row['tick_time'])).total_seconds()*1000
+                row['lag_ms'] = round(lag, 1) if lag >= 0 else None
+            except (TypeError, ValueError):
+                row['lag_ms'] = None
+        if code in BOARD_INDICES:
+            indices[code] = row
+        else:
+            info = meta.get(code) or {}
+            row['name'] = info.get('name') or row['name'] or code[:6]
+            row['sector'] = info.get('v4_sector') or info.get('sws_l2') or row['sector']
+            if row['amount'] is None:
+                row['amount'] = item.get('total_amount')
+            stocks.append(row)
+    if not indices and not stocks:
+        return None
+
+    def rank(row):
+        return tuple(v if isinstance(v, (float, int)) and math.isfinite(v) else -math.inf
+                     for v in (row['amount'], row['gain_pct']))
+
+    return dict(day=day, mode='cache_snapshot', is_demo=False, is_cached_baseline=True,
+                cache_label=label, updated_at=captured, latest_tick_time=max(
+                    (r['tick_time'] for r in indices.values() if r['tick_time']), default=None),
+                indices=[dict(indices.get(c, {}), code=c, name=name, bare_code=c[:6])
+                         for c, name in BOARD_INDICES.items() if c in INDEX_NAMES or c in indices],
+                stocks=sorted(stocks, key=rank, reverse=True)[:120])
+
+
+def demo_minutes(tick, pre, price, row):
+    if not pre or not price or not tick:
+        return []
+    times = [f'{m//60:02}:{m%60:02}' for m in (*range(570, 691), *range(780, 901))]
+    times = [t for t in times if t <= tick]
+    points = []
+    weight = cost = 0
+    rng = Random(row.get('code'))
+    volume = numeric(row.get('volume'))
+    weights = [(1+4*math.exp(-i/18)+math.exp(-abs(i-121)/10))*rng.uniform(.4, 2)
+               for i in range(len(times))]
+    start = numeric(row.get('open_price')) or pre
+    scale = .00038 if row.get('code') in BOARD_INDICES else .002
+    walk = [0]
+    for _ in times:
+        walk.append(walk[-1]+rng.gauss(0, scale))
+    total = sum(weights)
+    for i, t in enumerate(times):
+        fraction = i/(len(times)-1) if len(times)>1 else 1
+        value = start + (price-start)*fraction + pre*(walk[i]-walk[len(times)-1]*fraction)
+        value = round(min(row.get('high') or math.inf, max(row.get('low') or 0, value)), 2)
+        weight += weights[i]
+        cost += value*weights[i]
+        points.append(dict(t=t, price=value, avg_price=cost/weight,
+                           bar_vol=volume*weights[i]/total/100 if volume is not None else None))
+    return points
+
+
 class Dashboard:
+    def _golden_files(self, day, pattern):
+        base = self._golden_root
+        folder = base / day
+        if base.is_symlink() or folder.is_symlink() or not folder.is_dir() or folder.resolve() != folder:
+            return []
+        files = []
+        for path in folder.glob(pattern):
+            if path.is_symlink():
+                continue
+            file = safe_file(folder, path.name)
+            if file:
+                files.append(file)
+        return sorted(files, key=lambda p: p.stat().st_mtime_ns, reverse=True)
+
+    def golden_window_preview(self, day, window_id):
+        if not day or window_id not in GOLDEN_IDS:
+            return None
+        try:
+            selected_day(day)
+        except (ValueError, TypeError):
+            return None
+        return next(iter(self._golden_files(day, window_id + '-*.html')), None)
+
+    def _baseline(self, day):
+        root = self.data_dir / 'golden_cache'
+        for key, label in CACHE_LABELS.items():
+            name = f'{day}-{key}.json.gz'
+            path = safe_file(root, name)
+            if not path or path != root / name:
+                continue
+            try:
+                db = safe_file(self.data_dir, 'monster_dual_layer_db.json')
+                # Avoid decoding the full market and stock database every second.
+                version = (path, path.stat().st_mtime_ns, db, db.stat().st_mtime_ns if db else None)
+                cached = self._cached_snapshot
+                if cached and cached[0] == version:
+                    return cached[1]
+                with gzip.open(path, 'rb') as stream:
+                    obj = json.loads(stream.read(16 * 1024 * 1024))
+                if (obj['day'] != day or obj['key'] != key or obj.get('is_demo') or obj.get('mode') == 'preview'
+                        or datetime.fromisoformat(obj['captured_at']).date().isoformat() != day):
+                    continue
+                meta = {}
+                if db and db.name == 'monster_dual_layer_db.json':
+                    try:
+                        meta = MonsterDB(db).by_obid
+                    except Exception:
+                        pass
+                board = snapshot_board(day, label, obj['captured_at'], list_items(obj['quotes']), meta)
+                if board:
+                    self._cached_snapshot = version, board
+                    return board
+            except (OSError, zlib.error, EOFError, ValueError, KeyError, TypeError, OverflowError):
+                continue
+
+        for wid in reversed(GOLDEN_IDS):
+            for path in self._golden_files(day, wid + '-*.json'):
+                obj = read_json(path)
+                if not isinstance(obj, dict) or obj.get('day', day) != day or obj.get('mode') == 'preview':
+                    continue
+                report = public_window(obj)
+                if report['is_demo']:
+                    continue
+                rows = [dict(r, code=c) for c, r in report['indices'].items()]
+                board = snapshot_board(day, '今日最新黄金窗实盘快照', report['received_at'],
+                                       rows + report['active_leaders'], {})
+                if board:
+                    return board
+
+    def _refresh_watch(self, board, day):
+        radar = board.get('anomaly_radar')
+        if not isinstance(radar, dict) or radar.get('is_demo') or board.get('is_demo'):
+            return
+        watch = self.data_dir / 'anomaly_watch_lists.json'
+        try:
+            changed = watch.stat().st_mtime_ns if not watch.is_symlink() and watch.is_file() else None
+            if changed == radar.get('watch_mtime_ns'):
+                return
+            cached = load_anchors(self.data_dir/'anomaly_anchors'/(day+'.json.gz'), day)
+            if cached:
+                market, rank, _ = cached
+                quotes = {r['code']: r for r in board.get('stocks', [])}
+                for code, item in radar.get('unavailable', {}).items():
+                    quotes.setdefault(code, dict(tick_time=item.get('tick_time')))
+                marks = {c: q for c, q in radar['benchmarks'].items() if not q.get('estimated') or q.get('stale')}
+                notices = [r for r in radar['recent_severe'] if r.get('rule') != '停牌']
+                fresh = evaluate_anomaly_radar(market, rank, quotes, marks, notices,
+                                               load_anomaly_watchlists(self.data_dir),
+                                               notice_status=radar.get('notice_status'), updated_at=board.get('updated_at'))
+                attach_radar(board, fresh)
+        except (ValueError, OSError, KeyError, TypeError):
+            return
+
+    def stock_chart(self, code, day, ref):
+        if not to_tencent_symbol(code):
+            raise ValueError('code')
+        day = selected_day(day)
+        files = self._golden_files(day, 'live_board.json')
+        raw = read_json(files[0]) if files else {}
+        if not isinstance(raw, dict) or raw.get('day', day) != day:
+            raw = {}
+        fallback = {} if raw else self.live_board(day)
+        board = raw or fallback['live_board'] or {}
+        if raw:
+            self._refresh_watch(board, day)
+        radar = board.get('anomaly_radar') or {}
+        overlays = radar.get('by_code') or {}
+        extra = {}
+        for group in ('key_monitoring', 'recent_severe', 'hot_deviations', 'tomorrow_severe', 'today_severe'):
+            extra.update({r['code']: r for r in list_items(radar.get(group)) if isinstance(r, dict) and r.get('code')})
+        for group in (radar.get('multi_anomaly') or {}).values():
+            for r in list_items(group):
+                extra.setdefault(r['code'], r)
+        demo = bool(board.get('is_demo') or board.get('mode') == 'preview')
+        root = self.data_dir / 'board_static'
+        cache = {}
+        for suffix in (['.demo.json.gz', '.json.gz'] if demo else ['.json.gz']):
+            path = safe_file(root, day+suffix)
+            if not path or path != root / (day+suffix):
+                continue
+            try:
+                stat = path.stat()
+                key = (path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                previous, cache = self._board_cache
+                if previous != key:
+                    cache = load_static(path, day)
+                    self._board_cache = (key, cache)
+            except (ValueError, EOFError, OSError, zlib.error):
+                cache = {}
+                continue
+            break
+        if not board:
+            demo = bool(cache.get('is_demo') or any(w['is_demo'] for w in fallback['golden_windows']))
+        meta = cache.get('stocks', {}) if bool(cache.get('is_demo')) == demo else {}
+        if not demo and code in overlays and isinstance(meta, dict) and code not in meta:
+            supplement = safe_file(root, day+'.radar.json.gz')
+            if supplement and supplement == root/(day+'.radar.json.gz'):
+                try:
+                    extra_meta = load_static(supplement, day)
+                    if not extra_meta.get('is_demo'):
+                        meta = extra_meta.get('stocks', {}) | meta
+                except (ValueError, EOFError, OSError, zlib.error):
+                    pass
+        online = ref and not demo and day == selected_day(None)
+        rows = {r.get('code'): r for key in ('indices', 'stocks')
+                for r in list_items(board.get(key)) if isinstance(r, dict)}
+
+        def series(symbol):
+            info = extra.get(symbol, {})
+            overlay = overlays.get(symbol) or (info if info.get('trigger_price') else None)
+            row = info | (overlay or {}) | rows.get(symbol, {})
+            if not row.get('name') or row.get('name') == symbol[:6]:
+                row['name'] = (overlay or {}).get('name') or info.get('name') or row.get('name')
+            if row.get('tick_time') and not str(row['tick_time']).startswith(day):
+                row = {}
+            entry = meta.get(symbol) if isinstance(meta, dict) else None
+            history = entry.get('daily_bars') if isinstance(entry, dict) else []
+            bars = [b for item in list_items(history) if (b := normalize_bar(item)) and b['date'] <= day]
+            source = '演练合成日K' if demo else '米筐日线'
+            public = False
+            if not bars and online:
+                fallback = _fetch_kline(symbol)
+                bars = [dict(b) for b in fallback.get('bars', []) if b['date'] <= day]
+                if bars:
+                    public = True
+                    source = '公开参照日K（腾讯）'
+            current = normalize_bar([day, *(row.get(k) for k in ('open_price','price','high','low','volume'))])
+            if current:
+                if public:
+                    current['volume'] /= 100  # Tencent bars use lots
+                bars = [b for b in bars if b['date'] < day] + [current]
+            kline = dict(available=bool(bars), source=source if bars else '日K暂无数据',
+                         bars=bars, live_overlay=bool(current and not demo), volume_unit='手' if public else '股')
+            pre = numeric(row.get('pre_close'))
+            price = numeric(row.get('price'))
+            tick = str(row.get('tick_time') or (board.get('latest_tick_time') if demo else '') or '')[11:16]
+            points = pick_rows(row.get('minutes'), ('t','price','avg_price','bar_vol'), 242)
+            label = '米筐实时分时'
+            if demo:
+                label = '演练合成分时'
+                points = demo_minutes(tick, pre, price, row)
+            else:
+                third = _fetch_minute(symbol) if online else {}
+                if third.get('points') and third.get('day') == day:
+                    points = [dict(p) for p in third['points']]
+                    label = '公开参照补全(腾讯)'
+                    pre = pre or numeric(third.get('pre_close'))
+                if price and ('09:30' <= tick <= '11:30' or '13:00' <= tick <= '15:00'):
+                    if not points or tick > points[-1]['t']:
+                        points.append(dict(t=tick, price=price, avg_price=None, bar_vol=None))
+                    elif tick == points[-1]['t']:
+                        points[-1]['price'] = price
+                    if tick == points[-1]['t'] and label.startswith('公开'):
+                        label = '公开分时 + 米筐实时点'
+            minute = dict(available=bool(points), day=day, source=label if points else '分时暂无数据',
+                          pre_close=pre, points=points)
+            if not price and points:
+                price = numeric(points[-1]['price'])
+            gain = (price/pre-1)*100 if price and pre else row.get('gain_pct')
+            return dict(code=symbol, anomaly=_risk_row(overlay), pre_close=pre, name=row.get('name') or BOARD_INDICES.get(symbol),
+                        minute=minute, kline=kline, price=price, gain_pct=gain,
+                        sparkline=pick_rows(row.get('sparkline'), ('t','price','gain_pct','tick_time'), 60))
+
+        related = None if code in BOARD_INDICES else {
+            '30':'399006.XSHE', '68':'000688.XSHG', '60':'000001.XSHG', '00':'399001.XSHE'
+        }.get(code[:2])
+        return public_values(dict(series(code), day=day, is_demo=demo,
+                                  related_index=series(related) if related else None))
+
+    def _board_days(self, day):
+        base = self._golden_root
+        days = []
+        if base.is_dir() and not base.is_symlink() and base.resolve() == base:
+            for folder in base.iterdir():
+                try:
+                    name = selected_day(folder.name)
+                except ValueError:
+                    continue
+                if any(re.fullmatch(r'(live_board|ws_telemetry|(?:0925|0932|1301|1431)-.+)\.json', f.name)
+                       for f in self._golden_files(name, '*.json')):
+                    days.append(name)
+        cache = self.data_dir / 'golden_cache'
+        if cache.is_dir() and not cache.is_symlink():
+            for path in cache.glob('*.json.gz'):
+                if not re.fullmatch(r'[0-9-]{10}-(1431_base|1301_base|0925)\.json\.gz', path.name):
+                    continue
+                try:
+                    name = selected_day(path.name[:10])
+                except ValueError:
+                    continue
+                if name not in days and safe_file(cache, path.name) == path:
+                    days.append(name)
+        days.sort(reverse=True)
+        today = selected_day(None)
+        day = selected_day(day) if day is not None else today if today in days or not days else days[0]
+
+        return day, days
+
+    def live_board_signature(self, day=None):
+        # Avoid walking historical directories on every poll during live trading.
+        if day is None:
+            today = selected_day(None)
+            day = today if self._golden_files(today, 'live_board.json') else self._board_days(None)[0]
+        else:
+            day = selected_day(day)
+        files = []
+        for pattern in ('live_board.json', 'ws_telemetry.json', *(wid + '-*.json' for wid in GOLDEN_IDS)):
+            files.extend(self._golden_files(day, pattern)[:1])
+        cache = self.data_dir / 'golden_cache'
+        for key in CACHE_LABELS:
+            name = f'{day}-{key}.json.gz'
+            if safe_file(cache, name) == cache / name:
+                files.append(cache / name)
+        watch = self.data_dir / 'anomaly_watch_lists.json'
+        if not watch.is_symlink() and watch.is_file():
+            files.append(watch)
+        signature = []
+        for path in files:
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                continue
+            signature.append((path.name, st.st_mtime_ns, st.st_size, st.st_ino))
+        return day, tuple(signature)
+
+    def live_board(self, day=None, *, include_ref=False, ref_codes=()):
+        day, days = self._board_days(day)
+
+        def latest(pattern):
+            for file in self._golden_files(day, pattern):
+                obj = read_json(file)
+                if isinstance(obj, dict) and obj and obj.get('day', day) == day:
+                    return obj
+            return {}
+
+        raw = latest('live_board.json')
+        if raw:
+            self._refresh_watch(raw, day)
+        fallback = None if raw else self._baseline(day)
+        board = public_board(raw or fallback) if raw or fallback else None
+        tele = latest('ws_telemetry.json')
+        telemetry = None
+        if tele:
+            telemetry = pick(tele, ('day', 'updated_at', 'ws_frames', 'ws_silent_signals', *QUOTA))
+            telemetry['ws_latency_ms'] = pick(tele.get('ws_latency_ms'), set(LATENCY.values()) | set(LATENCY))
+            telemetry['ws_tier_history'] = []
+            for item in list_items(tele.get('ws_tier_history')):
+                if isinstance(item, dict):
+                    tier = pick(item, ('time', 'tier', 'stocks', 'requested_count', 'accepted_count', 'statutory_complete'))
+                    for field in ('missing_statutory', 'missing_pins', 'missing_board'):
+                        tier[field] = [c for c in strings(item.get(field)) if re.fullmatch(r'\d{6}\.XSH[EG]', c)]
+                    telemetry['ws_tier_history'].append(tier)
+            telemetry = public_values(telemetry)
+        windows = []
+        for wid in GOLDEN_IDS:
+            data = latest(wid + '-*.json')
+            if data:
+                preview = self.golden_window_preview(day, wid)
+                windows.append(dict(public_window(data), window_id=wid, preview_available=bool(preview),
+                                    preview_url=f'/preview/golden/{day}/{wid}' if preview else None))
+        reference = None
+        demo = (board or {}).get('is_demo') or (not board and (
+            tele.get('is_demo') or tele.get('mode') == 'preview' or any(w['is_demo'] for w in windows)))
+        if include_ref and day == selected_day(None) and not demo:
+            reference = public_values(_fetch_reference([*INDEX_NAMES, *ref_codes], background=True))
+        stamp = datetime.now(TZ)
+        return dict(day=day, available_days=days, server_now=stamp.isoformat(timespec='milliseconds'),
+                    server_epoch_ms=int(stamp.timestamp()*1000), has_live_board=bool(raw),
+                    has_cached_board=bool(fallback), reference_quotes=reference,
+                    has_telemetry=bool(tele), live_board=board,
+                    ws_telemetry=telemetry, golden_windows=windows)
+
+
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.config = self._active_config()
         self.data_dir = (self.root / self.config.get("data_dir", "data")).resolve()
-        self.reports_dir = (self.root / self.config.get("reports_dir", "reports")).resolve()
+        reports = self.root / self.config.get("reports_dir", "reports")
+        self.reports_dir = reports.resolve()
+        self._board_cache = (None, {})
+        self._cached_snapshot = None
+        self._golden_root = reports / "golden_windows"
         self.db_path = self.data_dir / "monitor.sqlite3"
         self._service = None
         self._service_time = 0
@@ -171,18 +732,16 @@ class Dashboard:
     def connection(self):
         db = None
         try:
-            db_path = safe_file(self.data_dir, self.db_path.name)
-            if db_path:
+            snapshot = safe_file(self.data_dir, "monitor.readonly.sqlite3")
+            if snapshot != self.data_dir / "monitor.readonly.sqlite3":
+                snapshot = None
+            db_path = snapshot or safe_file(self.data_dir, self.db_path.name)
+            # A read-only mount cannot initialize WAL shared memory. Wait for
+            # the first export there. Only replaced, sealed files are immutable.
+            if db_path and (snapshot or not os.statvfs(self.data_dir).f_flag & os.ST_RDONLY):
                 uri = db_path.as_uri() + "?mode=ro"
-                # A checkpointed WAL database has no sidecars. Opening it normally,
-                # even mode=ro, would create -wal/-shm files in a writable directory.
-                wal = db_path.with_name(db_path.name + "-wal")
-                shm = db_path.with_name(db_path.name + "-shm")
-                if not wal.exists():
+                if snapshot:
                     uri += "&immutable=1"
-                elif not shm.is_file():
-                    # An orphan WAL needs the writer to recover it, not the UI.
-                    raise sqlite3.OperationalError("WAL shared memory is unavailable")
                 db = sqlite3.connect(uri, uri=True, timeout=3)
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA query_only=ON")
@@ -776,19 +1335,121 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def stream_board(self, day):
+        server = self.server
+        app = server.dashboard
+        if day is not None:
+            selected_day(day)
+        with server._sse_lock:
+            full = server._sse_clients >= server.max_sse_clients
+            if not full:
+                server._sse_clients += 1
+        if full:
+            return self.send_content(503, {'error': '实时推送连接数已达上限，请稍后重试或切换轮询'})
+
+        def frame():
+            payload = json.dumps(finite(app.live_board(day)), ensure_ascii=False, allow_nan=False,
+                                 separators=(',', ':'))
+            return f'event: board\ndata: {payload}\n\n'.encode()
+
+        try:
+            signature = app.live_board_signature(day)
+            first = frame()
+            self.connection.settimeout(2)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-cache, no-store, no-transform')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.send_header('Connection', 'keep-alive')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.end_headers()
+            self.wfile.write(first)
+            self.wfile.flush()
+            last = time.monotonic()
+            while not server._sse_stop.wait(server.sse_poll_interval):
+                # A streaming GET has no request body. Detect a closed peer even on idle days.
+                if select.select([self.connection], [], [], 0)[0]:
+                    break
+                current = app.live_board_signature(day)
+                if current != signature:
+                    signature = current
+                    self.wfile.write(frame())
+                elif time.monotonic() - last >= server.sse_keepalive_interval:
+                    self.wfile.write(b': ping\n\n')
+                else:
+                    continue
+                self.wfile.flush()
+                last = time.monotonic()
+        except OSError:
+            # Includes broken pipes, resets and socket timeouts.
+            pass
+        finally:
+            self.close_connection = True
+            with server._sse_lock:
+                server._sse_clients -= 1
+
     def do_GET(self):
-        host = self.headers.get("Host", "").split(":")[0]
+        hosts = self.headers.get_all("Host", [])
+        local = (self.client_address[0] in ("127.0.0.1", "::1") and len(hosts) == 1
+                 and re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?", hosts[0], re.I))
         parsed = urlsplit(self.path)
         path = unquote(parsed.path)
-        landing_navigation = (path in ("/", "/index.html")
+        landing_navigation = (path in ("/", "/index.html", "/live")
                               and self.headers.get("Sec-Fetch-Mode") == "navigate"
                               and self.headers.get("Sec-Fetch-Dest") == "document")
-        if host not in ("127.0.0.1", "localhost") or (self.headers.get("Sec-Fetch-Site") == "cross-site" and not landing_navigation):
+        remote = not local
+        token = self.server.access_token
+        if ((remote and not token and not self.server.trusted_proxy)
+                or (self.headers.get("Sec-Fetch-Site") == "cross-site" and not landing_navigation)):
             return self.send_content(403, {"error": "只允许本机同源访问"})
         query = parse_qs(parsed.query)
         value = lambda key, default="": query.get(key, [default])[0]
+        golden = GOLDEN_ROUTE.fullmatch(path)
+        if remote:
+            if path not in ('/live', '/live.css', '/live.js', '/api/live-board', '/api/live-board/stream', '/api/stock-chart') and not golden:
+                return self.send_content(403, {"error": "仅允许访问实时对表"})
+
+        if remote and token:
+            def valid(candidate):
+                return hmac.compare_digest(candidate.encode(), token.encode())
+
+            if path == '/live' and valid(value('token')):
+                self.send_response(302)
+                self.send_header('Set-Cookie', f'ashare_live_token={quote(token, safe="")}; HttpOnly; SameSite=Lax; Path=/')
+                self.send_header('Location', '/live')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Referrer-Policy', 'no-referrer')
+                self.end_headers()
+                return
+            cookies = SimpleCookie()
+            try:
+                cookies.load(self.headers.get('Cookie', ''))
+            except CookieError:
+                cookies.clear()
+            cookie = cookies.get('ashare_live_token')
+            if not (valid(self.headers.get('X-Access-Token', '')) or (cookie and valid(unquote(cookie.value)))):
+                if path == '/live':
+                    return self.send_content(401, '<!doctype html><meta charset="utf-8"><title>实时对表</title>'
+                                             '<form action="/live" method="get"><label>请输入有效访问口令 '
+                                             '<input type="password" name="token" required></label><button>进入大屏</button></form>',
+                                             'text/html; charset=utf-8')
+                return self.send_content(401, {'error': '请输入有效访问口令'})
         app = self.server.dashboard
         try:
+            if path == '/api/stock-chart':
+                return self.send_content(200, app.stock_chart(value('code'), value('day') or None, value('ref') == '1'))
+            if path == '/api/live-board/stream':
+                return self.stream_board(value('day') or None)
+            if path == '/api/live-board':
+                codes = [c for c in value('codes').split(',') if c][:26]
+                return self.send_content(200, app.live_board(value('day') or None,
+                                                             include_ref=value('ref') == '1', ref_codes=codes))
+            if golden:
+                file = app.golden_window_preview(*golden.groups())
+                if file:
+                    return self.send_content(200, file.read_bytes(), "text/html; charset=utf-8", preview=True)
+                return self.send_content(404, {"error": "该窗口暂无预览"})
             if path == "/api/dashboard":
                 return self.send_content(200, app.dashboard(value("day") or None))
             if path == "/api/premarket":
@@ -820,7 +1481,7 @@ class Handler(BaseHTTPRequestHandler):
                     if file:
                         return self.send_content(200, file.read_bytes(), "text/html; charset=utf-8", preview=True)
                 return self.send_content(404, {"error": "尚未生成该邮件预览"})
-            allowed = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/styles.css": "styles.css", "/icons.svg": "icons.svg"}
+            allowed = {"/live": "live.html", "/live.js": "live.js", "/live.css": "live.css", "/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/styles.css": "styles.css", "/icons.svg": "icons.svg"}
             if path not in allowed:
                 return self.send_content(404, {"error": "页面不存在"})
             file = safe_file(STATIC.resolve(), allowed[path])
@@ -836,8 +1497,26 @@ class Handler(BaseHTTPRequestHandler):
         self.send_content(405, {"error": "工作台仅支持只读操作"})
 
 
-def make_server(root, port=8765, host="127.0.0.1"):
-    server = ThreadingHTTPServer((host, port), Handler)
+class DashboardServer(ThreadingHTTPServer):
+    def shutdown(self):
+        self._sse_stop.set()
+        super().shutdown()
+
+    def server_close(self):
+        self._sse_stop.set()
+        super().server_close()
+
+
+def make_server(root, port=8765, host="127.0.0.1", access_token=None, trusted_proxy=None):
+    server = DashboardServer((host, port), Handler)
+    server._sse_stop = threading.Event()
+    server._sse_lock = threading.Lock()
+    server._sse_clients = 0
+    server.max_sse_clients = 16
+    server.sse_poll_interval = 0.15
+    server.sse_keepalive_interval = 15.0
+    server.access_token = os.getenv("WEB_ACCESS_TOKEN") if access_token is None else access_token
+    server.trusted_proxy = os.getenv("WEB_TRUSTED_PROXY") == "1" if trusted_proxy is None else trusted_proxy
     server.dashboard = Dashboard(root)
     server.daemon_threads = True
     return server
@@ -845,6 +1524,8 @@ def make_server(root, port=8765, host="127.0.0.1"):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="开盘监控本机只读工作台")
+    parser.add_argument("--access-token")
+    parser.add_argument("--trusted-proxy", action="store_true", help="仅限受控代理网络，允许无口令只读大屏")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1",
                         help="仅在容器内使用 0.0.0.0，宿主机端口仍须绑定回环地址")
@@ -854,7 +1535,10 @@ def main(argv=None):
         parser.error("端口必须在 1—65535 之间")
     runtime_dir = args.runtime_dir or default_runtime()
     try:
-        server = make_server(runtime_dir, args.port, args.host)
+        options = {} if args.access_token is None else {"access_token": args.access_token}
+        if args.trusted_proxy:
+            options["trusted_proxy"] = True
+        server = make_server(runtime_dir, args.port, args.host, **options)
     except OSError as exc:
         print("无法启动工作台：端口可能已被占用，请使用 --port 指定其他端口。", file=sys.stderr)
         return 1

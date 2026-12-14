@@ -113,7 +113,7 @@ class DashboardTests(unittest.TestCase):
         store.close()
         folder = root / "data"
         before = {f.name: f.read_bytes() for f in folder.iterdir()}
-        self.assertEqual(set(before), {"monitor.sqlite3"})
+        self.assertEqual(set(before), {"monitor.sqlite3", "monitor.readonly.sqlite3"})
         self.assertEqual(len(Dashboard(root).dashboard("2026-12-01")["scans"]), 1)
         self.assertEqual({f.name: f.read_bytes() for f in folder.iterdir()}, before)
 
@@ -804,5 +804,114 @@ class HttpTests(DashboardTests):
         self.assertIn(day, data['days'])
 
 
+def test_read_only_live_wal(tmp_path):
+    folder = tmp_path / 'data'
+    folder.mkdir()
+    path = folder / 'monitor.sqlite3'
+    writer = sqlite3.connect(path)
+    try:
+        writer.execute('PRAGMA journal_mode=WAL')
+        writer.execute('PRAGMA wal_autocheckpoint=0')
+        writer.execute('CREATE TABLE live_sample(value INTEGER)')
+        writer.execute('INSERT INTO live_sample VALUES(42)')
+        writer.commit()
+        files = list(folder.iterdir())
+        assert {p.suffix for p in files} == {'.sqlite3', '.sqlite3-shm', '.sqlite3-wal'}
+        for file in files:
+            file.chmod(0o400)
+        folder.chmod(0o500)
+        with Dashboard(tmp_path).connection() as reader:
+            assert reader.execute('SELECT value FROM live_sample').fetchone()[0] == 42
+            assert reader.execute('PRAGMA query_only').fetchone()[0] == 1
+    finally:
+        folder.chmod(0o700)
+        for file in folder.iterdir():
+            file.chmod(0o600)
+        writer.close()
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_snapshot_atomic_readers_and_readonly_mount(tmp_path):
+    folder = tmp_path/'data'
+    store = Store(folder)
+    app = Dashboard(tmp_path)
+    snapshot = folder/'monitor.readonly.sqlite3'
+    try:
+        store.cache_set('sample', 1)
+        inode = snapshot.stat().st_ino
+        with app.connection() as first:
+            query = "SELECT payload FROM cache WHERE key='sample'"
+            assert first.execute('PRAGMA database_list').fetchone()[2] == str(snapshot.resolve())
+            assert first.execute(query).fetchone()[0] == '1'
+            store.cache_set('sample', 2)
+            assert snapshot.stat().st_ino != inode
+            assert first.execute(query).fetchone()[0] == '1'
+            with app.connection() as second:
+                assert second.execute(query).fetchone()[0] == '2'
+        assert not list(folder.glob('monitor.readonly.sqlite3-*'))
+        snapshot.unlink()
+        with patch('os.statvfs') as stat:
+            stat.return_value.f_flag = os.ST_RDONLY
+            with app.connection() as db:
+                assert db is None
+        with patch('sqlite3.connect', wraps=sqlite3.connect) as connect, app.connection() as db:
+            assert 'immutable' not in connect.call_args.args[0]
+            assert db.execute(query).fetchone()[0] == '2'
+    finally:
+        store.close()
+
+
+def test_radar_selected_rule_survives_async_chart():
+    import subprocess
+    script = Path(__file__).resolve().parents[1]/'ashare_monitor/web_static/live.js'
+    # Run the actual render and fetch handlers with an offline DOM and deferred chart.
+    setup = """
+const assert=require('node:assert/strict'), nodes={};
+const window={addEventListener(){}}, localStorage={getItem(){},setItem(){}};
+const setInterval=()=>{}, ResizeObserver=class{observe(){}};
+const document={documentElement:{classList:{toggle(){}}},querySelectorAll:()=>[],addEventListener(){},
+  getElementById:id=>nodes[id]??={children:[],value:'',clientWidth:400,clientHeight:200,classList:{toggle(){}}}};
+let respond;
+const fetch=()=>new Promise(resolve=>respond=resolve);
+"""
+    checks = """
+data={day:'2026-12-14'};
+const base={code:'600000.XSHG',name:'样例',trigger_price:10,rule_label:'复牌',s1_count:3,
+  start_day:'2026-12-10',end_day:data.day,window_days:3,window_limit:10,limit_up_triggers:true};
+const other={...base,rule_label:'临近百分百',trigger_price:12,start_day:'2026-12-11'};
+board={is_demo:true,anomaly_radar:{by_code:{[base.code]:base},today_severe:[base],
+  tomorrow_severe:[{...base,tomorrow_limit_up_triggers:true,tomorrow_rule:'S3+',tomorrow_window_days:19,
+    tomorrow_trigger_price:11,tomorrow_start_day:'2026-12-01'}],
+  multi_anomaly:{resumption_10d:[base],s1_multi:[base],near_s2:[other]}}};
+group=7;
+classic();
+assert.match($('quotes').innerHTML,/今日将触.*明日将触/);
+radarTab=1;
+classic();
+assert.equal(visible.length,1);
+assert.match($('quotes').innerHTML,/复牌10日.*10日3次.*临近100%/);
+$('quotes').onclick({target:{closest:s=>s==='button'?null:{dataset:{index:0,tier:2}}}});
+respond({ok:true,json:()=>({code:base.code,anomaly:base,minute:{source:'mock',points:[{t:'10:00',price:10}]},
+  kline:{source:'mock',bars:[{date:data.day,open:10,high:11,low:9,close:10}]}})});
+setImmediate(()=>{
+  assert.match($('risk').innerHTML,/临近百分百/);
+  for(const id of ['intraday','candles'])assert.match($(id).innerHTML,/异动 12.00/);
+  assert.match($('candles').innerHTML,/12-11起/);
+  radarTab=0;
+  classic();
+  $('quotes').onclick({target:{closest:s=>s==='button'?null:{dataset:{index:0,tier:1}}}});
+  assert.match($('risk').innerHTML,/明日推演 · S3/);
+  for(const id of ['intraday','candles'])assert.match($(id).innerHTML,/明日推演 11.00/);
+  assert.match($('candles').innerHTML,/30日窗.*12-01起/);
+  radarTab=3;
+  board.anomaly_radar.key_monitoring=[{code:base.code,status:'监管中'}];
+  classic();
+  assert.ok($('risk').hidden);
+  assert.doesNotMatch($('candles').innerHTML,/日窗|异动 10.00/);
+});
+"""
+    subprocess.run(['node'], input=setup+script.read_text().rstrip().removesuffix('refresh();')+checks,
+                   text=True, check=True, timeout=10)

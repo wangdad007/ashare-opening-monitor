@@ -1,5 +1,6 @@
 """Normalize the SDK's TickObject, dataframe and live_md feed to one model."""
 from datetime import datetime
+import math
 
 from .common import TZ, DataError
 from .monster_db import rq_id
@@ -8,7 +9,8 @@ from .surge_factors import QuoteTick, numeric, resolve_tick_price
 
 TICK_FIELDS = ('last', 'price', 'open', 'prev_close', 'pre_close', 'volume', 'total_turnover', 'amount',
                'limit_up', 'limit_down', 'a1', 'b1', 'a1_v', 'b1_v', 'asks', 'bids', 'ask_vols', 'bid_vols',
-               'ask', 'bid', 'ask_vol', 'bid_vol', 'trading_phase_code')
+               'ask', 'bid', 'ask_vol', 'bid_vol', 'trading_phase_code', 'high', 'low',
+               *(f'{side}{i}{suffix}' for side in 'ab' for i in range(2, 6) for suffix in ('', '_v')))
 SNAPSHOT_FIELDS = ('order_book_id', 'datetime', *TICK_FIELDS)
 LIVE_FIELDS = ['last', 'open', 'prev_close', 'volume', 'total_turnover', 'limit_up', 'limit_down',
                'a1', 'b1', 'a1_v', 'b1_v']
@@ -42,13 +44,35 @@ def exchange_time(value):
     return _time(value if type(value) is datetime else str(value)) if value is not None else None
 
 
-def quote_from_row(row, received_at=None):
+def _depth(row, side):
+    prefix = side[0]
+    levels = next((row[k] for k in (side+'_vols', side+'_vol')
+                   if isinstance(row.get(k), (list, tuple)) and len(row[k])), ())
+    values = []
+    for i in range(5):
+        raw = row.get(f'{prefix}{i+1}_v')
+        if raw is None and i < len(levels):
+            raw = levels[i]
+        value = numeric(raw)
+        if isinstance(raw, bool) or value is None or value < 0:
+            return None
+        values.append(value)
+    total = sum(values)
+    return total if math.isfinite(total) else None
+
+
+def quote_from_row(row, received_at=None, *, keep_invalid_reference=False):
     channel = str(row.get('channel', '')).removeprefix('tick_')
     code = next((c for value in (row.get('order_book_id'), row.get('code'), channel) if (c := rq_id(value))), None)
     tick_time = exchange_time(row.get('datetime')) or exchange_time(row.get('tick_time')) or exchange_time(row.get('timestamp'))
     preclose = numeric(row.get('prev_close')) or numeric(row.get('pre_close'))
-    if not code or not tick_time or not preclose or preclose <= 0:
+    if not code or not tick_time:
         return None
+    if not preclose or preclose <= 0:
+        if not keep_invalid_reference:
+            return None
+        # Board-only invalidation event. Never pass it to strategies or snapshots.
+        preclose = 0
     raw = dict(row)
     for key, arrays in [('a1', ('asks', 'ask')), ('b1', ('bids', 'bid')),
                         ('a1_v', ('ask_vols', 'ask_vol')), ('b1_v', ('bid_vols', 'bid_vol'))]:
@@ -65,7 +89,10 @@ def quote_from_row(row, received_at=None):
     if amount is None:
         amount = numeric(row.get('amount'))
     return QuoteTick(code, tick_time.astimezone(TZ), price, preclose, amount, numeric(row.get('volume')),
-                     numeric(row.get('limit_up')), virtual, volume, received_at,
-                     open_price=numeric(raw.get('open')), limit_down=numeric(raw.get('limit_down')),
+                     numeric(row.get('limit_up', row.get('upper_limit'))), virtual, volume, received_at,
+                     open_price=numeric(raw.get('open')), limit_down=numeric(raw.get('limit_down', raw.get('lower_limit'))),
                      b1=numeric(raw.get('b1')), b1_v=numeric(raw.get('b1_v')),
+                     high=numeric(raw.get('high')), low=numeric(raw.get('low')),
+                     a1=numeric(raw.get('a1')), a1_v=numeric(raw.get('a1_v')),
+                     bid_vol_sum=_depth(row, 'bid'), ask_vol_sum=_depth(row, 'ask'),
                      trading_phase_code=row.get('trading_phase_code'))

@@ -92,7 +92,8 @@ def _flags(obj, ids):
 class RqsdkProvider(MarketDataProvider):
     name = 'rqsdk'
 
-    def __init__(self, cfg, store, client=None):
+    def __init__(self, cfg, store, client=None, *, stop=None):
+        self.stop = stop
         self.cfg, self.store, self.client = cfg, store, client
         self.injected = client is not None
         self.settings = cfg.get('rqsdk', {})
@@ -125,7 +126,12 @@ class RqsdkProvider(MarketDataProvider):
         self.client = sdk
         return sdk
 
+    def _check_stop(self):
+        if self.stop is not None and self.stop.is_set():
+            raise DataError('行情准备已停止')
+
     def _call(self, api, *args, **kwargs):
+        self._check_stop()
         client = self._connect()
         try:
             namespace, sep, method = api.rpartition('.')
@@ -303,6 +309,7 @@ class RqsdkProvider(MarketDataProvider):
         if metadata_at > cutoff:
             payload['premarket_reconstructed_at'] = iso(metadata_at)
         self.anchors = prepare_anchors(payload, day, cutoff, self.store)
+        self._check_stop()
         self.store.cache_set(key, payload)
         self.prepared = payload
         return payload

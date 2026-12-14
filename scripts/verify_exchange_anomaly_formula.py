@@ -30,7 +30,6 @@ OUT = ROOT / 'reports/formula-verification-202610'
 CACHE = OUT / 'cache'
 CHARTS = OUT / 'charts'
 PDF = ROOT / '沪深主板10cm异动公式官方公告回测验证报告.pdf'
-BUNDLE = Path('/Users/hacker/Downloads/quant-hub/atlas-quantjudge-publish-20261028/.artifacts/rqalpha-public-m0-20261113.h6MMgZ/bundle')
 CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
 BEGIN, SELF, ANCHOR, EVAL, END = 20260601, 20260701, 20260921, 20261008, 20261030
 SSE_PAGE = 'https://www.sse.com.cn/disclosure/diclosure/ycjyxx/main/'
@@ -129,20 +128,23 @@ def main():
     cli.add_argument('--fetch-only', action='store_true', help='只拉取并校验官方源文件')
     cli.add_argument('--no-render', action='store_true', help='只重算对账 JSON')
     cli.add_argument('--render-only', action='store_true', help='从已生成的 JSON 重新渲染本地报告')
+    cli.add_argument('--bundle', type=Path, default=ROOT / 'bundle', help='本地行情 bundle 目录')
     args = cli.parse_args()
     if args.render_only:
         render(json.loads((OUT / 'reconciliation_result.json').read_bytes()))
         return 0
+    if not (args.bundle / 'trading_dates.npy').is_file():
+        cli.error('请通过 --bundle 指定含 trading_dates.npy 的本地行情目录')
     CACHE.mkdir(parents=True, exist_ok=True)
     CHARTS.mkdir(parents=True, exist_ok=True)
-    dates = np.load(BUNDLE / 'trading_dates.npy', allow_pickle=False)
+    dates = np.load(args.bundle / 'trading_dates.npy', allow_pickle=False)
     calendar = [int(d) for d in dates if BEGIN <= d <= END]
     sessions = [d for d in calendar if d >= ANCHOR]
     assert len(sessions) == 24 and sum(d >= EVAL for d in sessions) == 17
     sources, manifest = fetch_sources(sessions, args.offline)
     if args.fetch_only:
         return int(not all(r['ok'] for r in manifest))
-    result = reconcile(calendar, sources, manifest)
+    result = reconcile(calendar, sources, manifest, args.bundle)
     dump(OUT / 'reconciliation_result.json', result)
     if not args.no_render:
         render(result)
@@ -154,8 +156,8 @@ class PlainPickle(pickle.Unpickler):
         raise ValueError(f'Unexpected pickle global: {module}.{name}')
 
 
-def instruments():
-    with (BUNDLE / 'instruments.pk').open('rb') as fp:
+def instruments(bundle):
+    with (bundle / 'instruments.pk').open('rb') as fp:
         records = PlainPickle(fp).load()
     pairs = [(r['order_book_id'], r) for r in records
              if r['type'] == 'CS' and r['board_type'] == 'MainBoard' and r['exchange'] in ('XSHE', 'XSHG')]
@@ -632,8 +634,8 @@ def cause(k, side, label, trace, comparisons, official_value, day_status, histor
     return '待解释：公告与候选不一致', evidence
 
 
-def reconcile(calendar, sources, manifest):
-    universe = instruments()
+def reconcile(calendar, sources, manifest, bundle):
+    universe = instruments(bundle)
     notices = {}
     parsing = defaultdict(dict)
     out_scope = []
@@ -676,7 +678,7 @@ def reconcile(calendar, sources, manifest):
     selection, matched_math, prewarm_prediction, rounding_examples = [], [], [], []
     audited_modes = ('pure', 'anchored', 'revised_pure', 'revised_anchored')
     with ExitStack() as stack:
-        open_h5 = lambda name: stack.enter_context(h5py.File(BUNDLE / (name + '.h5'), 'r'))
+        open_h5 = lambda name: stack.enter_context(h5py.File(bundle / (name + '.h5'), 'r'))
         files = [open_h5(n) for n in ('stocks', 'st_stock_days', 'suspended_days', 'ex_cum_factor')]
         indexes = load_indexes(open_h5('indexes'), calendar)
         for stock, meta in sorted(universe.items()):

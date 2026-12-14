@@ -107,14 +107,25 @@ class TestMonsterDB(unittest.TestCase):
 
 
 class TestFactors(unittest.TestCase):
+    def test_speed_start_price_and_threshold(self):
+        factor = Speed3sSurgeFactor()
+        current = tick('09:31:03', 12.1)
+        ranked = factor.measure(current, tick('09:31:00', 11))
+        self.assertAlmostEqual(ranked.speed_pct, 10)
+        self.assertAlmostEqual(ranked.tick.gain_pct, 21)
+        for invalid in (0, -1):
+            self.assertIsNone(factor.measure(current, tick('09:31:00', invalid)))
+        # 0.12 / 10.25 falls below the default 1.2% trigger.
+        self.assertEqual(factor.evaluate(context(tick('09:31:03', 10.37), tick('09:31:00', 10.25))), [])
+
     def test_speed_and_minima(self):
-        a, b = tick('09:31:00', 10.25, amount=120), tick('09:31:03', 10.37, amount=410)
+        a, b = tick('09:31:00', 10.25, amount=120), tick('09:31:03', 10.38, amount=410)
         ctx = context(b, a)
         signals = Speed3sSurgeFactor().evaluate(ctx)
         ranked = ctx.rankings[0]
-        self.assertAlmostEqual(ranked.speed_pct, 1.2)
-        self.assertAlmostEqual(ranked.speed_per_sec, 0.4)
-        self.assertAlmostEqual(ranked.tick.gain_pct, 3.7)
+        self.assertAlmostEqual(ranked.speed_pct, .13/10.25*100)
+        self.assertAlmostEqual(ranked.speed_per_sec, .13/10.25*100/3)
+        self.assertAlmostEqual(ranked.tick.gain_pct, 3.8)
         self.assertEqual(ranked.delta_amount, 290)
         self.assertEqual(signals[0].codes, (HUAWEI,))
         self.assertEqual(Speed3sSurgeFactor(min_gain_pct=4).evaluate(ctx), [])
@@ -142,7 +153,7 @@ class TestFactors(unittest.TestCase):
         self.assertEqual(Speed3sSurgeFactor().evaluate(context(b, a)), [])
         ctx = context(b, a)
         self.assertTrue(Speed3sSurgeFactor(allow_auction=True).evaluate(ctx))
-        self.assertAlmostEqual(ctx.rankings[0].speed_pct, 2.5)
+        self.assertAlmostEqual(ctx.rankings[0].speed_pct, .25/10.25*100)
         self.assertIsNone(ctx.rankings[0].delta_amount)
 
     def test_seal_requires_matching_bid_and_phase_is_preserved(self):

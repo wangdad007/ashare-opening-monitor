@@ -9,8 +9,8 @@ RUN if [ "$INSTALL_RQDATAC" = "1" ]; then \
     fi
 COPY ashare_monitor /app/ashare_monitor
 COPY config.json config.live.json config.rqsdk.example.json /app/
-RUN groupadd --gid 10001 monitor && useradd --uid 10001 --gid 10001 --create-home monitor && mkdir -p /app/data /app/reports && chown -R monitor:monitor /app
+RUN groupadd --gid 10001 monitor && useradd --uid 10001 --gid 10001 --create-home monitor && mkdir -p /app/data /app/reports && chown monitor:monitor /app/data /app/reports
 USER monitor
-ENV TZ=Asia/Shanghai PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 TZ=Asia/Shanghai PYTHONUNBUFFERED=1
 VOLUME ["/app/data", "/app/reports"]
 CMD ["python", "-m", "ashare_monitor", "--config", "/app/config.live.json", "daemon"]

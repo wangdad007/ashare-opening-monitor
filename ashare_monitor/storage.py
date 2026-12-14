@@ -1,15 +1,90 @@
+from contextlib import closing
+import fcntl
 import json
+import logging
+import os
 from dataclasses import asdict, is_dataclass
+from tempfile import NamedTemporaryFile
 import sqlite3
 import uuid
 from pathlib import Path
 from .common import canonical, digest, iso, now, stamp, DataError
 
 
+class _PublishingConnection(sqlite3.Connection):
+    """Publish committed transactions, including callers using with store.db."""
+
+    def publish(self):
+        # Serialize exporters across processes so an older backup cannot win.
+        # Lock the directory, never a second descriptor for SQLite's lock file.
+        try:
+            fd = os.open(self.folder, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                with NamedTemporaryFile(dir=self.folder, delete=False) as tmp:
+                    path = Path(tmp.name)
+                try:
+                    with closing(sqlite3.connect(path)) as copy:
+                        self.backup(copy)
+                        copy.execute("PRAGMA journal_mode=DELETE")
+                        schema_version = self._schema_version()
+                    os.replace(path, self.folder / "monitor.readonly.sqlite3")
+                    self._published_schema = schema_version
+                finally:
+                    path.unlink(missing_ok=True)
+            finally:
+                os.close(fd)
+        except (OSError, sqlite3.Error) as exc:
+            # The transaction is already committed. Never replay a delivery.
+            logging.getLogger(__name__).error("只读快照更新失败 (%s)", type(exc).__name__)
+
+    def _schema_version(self):
+        return self.execute("PRAGMA schema_version").fetchone()[0]
+
+    def commit(self):
+        pending = self.in_transaction
+        super().commit()
+        if pending or self._schema_version() != self._published_schema:
+            self.publish()
+
+    def __exit__(self, *args):
+        # SQLite's native context manager commits without calling our override.
+        pending = self.in_transaction
+        result = super().__exit__(*args)
+        # DDL may already have auto-committed without opening a transaction.
+        if args[0] is None and (pending or self._schema_version() != self._published_schema):
+            self.publish()
+        return result
+
+    def snapshot_fresh(self, had_wal):
+        target = self.folder / "monitor.readonly.sqlite3"
+        try:
+            info = target.stat()
+            if not info.st_size or target.is_symlink():
+                return False
+            if info.st_mtime_ns < (self.folder / "monitor.sqlite3").stat().st_mtime_ns:
+                return False
+            wal = self.folder / "monitor.sqlite3-wal"
+            if wal.exists():
+                # Opening an idle WAL database can itself create an empty log.
+                log = wal.stat()
+                if (had_wal or log.st_size) and log.st_mtime_ns > info.st_mtime_ns:
+                    return False
+            uri = target.resolve().as_uri() + "?mode=ro&immutable=1"
+            with closing(sqlite3.connect(uri, uri=True)) as copy:
+                schema = "SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name"
+                return (copy.execute(schema).fetchall() == [tuple(r) for r in self.execute(schema)]
+                        and copy.execute("PRAGMA quick_check(1)").fetchone() == ("ok",))
+        except (OSError, sqlite3.Error):
+            return False
+
+
 class Store:
     def __init__(self, folder):
         Path(folder).mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(Path(folder) / "monitor.sqlite3"), timeout=30)
+        had_wal = (Path(folder) / "monitor.sqlite3-wal").exists()
+        self.db = sqlite3.connect(str(Path(folder) / "monitor.sqlite3"), timeout=30, factory=_PublishingConnection)
+        self.db.folder = Path(folder)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript('''
@@ -38,7 +113,7 @@ class Store:
           CREATE TABLE IF NOT EXISTS anomaly_states (code TEXT PRIMARY KEY, payload TEXT);
           CREATE TABLE IF NOT EXISTS evaluations (report_id TEXT, created_at TEXT, payload TEXT);
         ''')
-        self.db.commit()
+        self.db._published_schema = self.db._schema_version()
         if not self.db.execute("SELECT 1 FROM cache WHERE key='storage:microsecond_timestamps:v1'").fetchone():
             with self.db:
                 for row in self.db.execute("SELECT id,asof,received_at FROM snapshots").fetchall():
@@ -46,6 +121,9 @@ class Store:
                         stamp(row['asof']).isoformat(timespec="microseconds"),
                         stamp(row['received_at']).isoformat(timespec="microseconds"),row['id']))
                 self.db.execute("INSERT INTO cache VALUES (?,?)",('storage:microsecond_timestamps:v1','true'))
+        elif not self.db.snapshot_fresh(had_wal):
+            # Bootstrap an existing database even before the first new write.
+            self.db.publish()
 
     def _write_official_notices(self, notices):
         for notice in notices:

@@ -14,12 +14,16 @@ import signal
 import smtplib
 import socket
 import ssl
-from threading import Event, current_thread, main_thread
+from tempfile import NamedTemporaryFile
+from threading import Event, Thread, current_thread, main_thread
 import time as wall
 from uuid import uuid4
 import zlib
 
 from .common import DataError, at, canonical, live_process_lock, now, stamp, write_json
+from .board_static import collect_static, load_static, save_static
+from .anomaly_radar import evaluate_anomaly_radar, load_anchors, load_anomaly_watchlists, pinned_codes, save_anchors
+from .live_board import STATUTORY_INDICES, BOARD_INDICES, DayLatency, LiveBoardTracker, build_preview_live_board, write_board
 from .mail import _build_message, esc, settings
 from .monster_db import BSE_NOTE, MonsterDB, tier_rank
 from .surge_demo import SurgeMonitorRunner, _core_watchlist, _session_interval, load_sanbanzu_pool
@@ -241,7 +245,10 @@ def validate_golden_snapshot(quotes, day, expected_stock_count, *, window_id=Non
             continue
         if q.code not in valid or q.tick_time >= valid[q.code].tick_time:
             valid[q.code] = q
-    valid = {c: q for c, q in valid.items() if c in INDEX_IDS or not _suspended(q, window_id)}
+    halted = {c for c, q in valid.items() if c not in INDEX_IDS and _suspended(q, window_id)}
+    # Cap exclusions so a feed full of zero-volume placeholders cannot pass.
+    expected_stock_count -= min(len(halted), max(0, expected_stock_count // 10))
+    valid = {c: q for c, q in valid.items() if c not in halted}
     equities = [q for c, q in valid.items() if c not in INDEX_IDS]
     if expected_stock_count <= 0 or not equities or len(equities) / expected_stock_count < min_coverage:
         reject(f'当日有效沪深个股覆盖不足 {len(equities)}/{expected_stock_count}，要求至少 {min_coverage:.0%}')
@@ -252,9 +259,17 @@ def validate_golden_snapshot(quotes, day, expected_stock_count, *, window_id=Non
         minimum = (_BASE_MIN if is_baseline else _SCAN_MIN).get(window_id)
         if minimum is None:
             reject('窗口时段未定义')
-        fresh = sum(q.tick_time.time() >= minimum for q in equities)
-        if fresh * 2 <= len(equities):
-            reject(f'交易所时间过早，仅 {fresh}/{len(equities)} 只达到 {minimum}')
+        spec = next(w for w in GOLDEN_WINDOWS if w['id'] == window_id)
+        maximum = time.fromisoformat(spec['baseline_end' if is_baseline else 'scan_end'])
+        if is_baseline and window_id == '1301':
+            maximum = time(11, 30, 59)
+        for code in INDEX_NAMES:
+            if not minimum <= valid[code].tick_time.time() <= maximum:
+                reject(f'指数 {code} 交易所时间超窗，要求 {minimum} 至 {maximum}')
+        valid = {c: q for c, q in valid.items() if minimum <= q.tick_time.time() <= maximum}
+        fresh = len(valid.keys() - INDEX_IDS)
+        if not fresh or fresh / expected_stock_count < min_coverage:
+            reject(f'交易所时间过早或超窗，仅 {fresh}/{expected_stock_count} 只在 {minimum} 至 {maximum}')
     return list(valid.values())
 
 
@@ -970,7 +985,14 @@ class GoldenEmailDispatcher:
             folder.mkdir(parents=True, exist_ok=True)
             html_path = folder / f'{alert_id}.html'
             json_path = folder / f'{alert_id}.json'
-            html_path.write_text(html, encoding='utf-8')
+            tmp = NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, delete=False)
+            try:
+                with tmp:
+                    tmp.write(html)
+                    tmp.flush()
+                os.replace(tmp.name, html_path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
             write_json(json_path, dict(report, subject=subject, alert_id=alert_id))
             row = {
                 'alert_id': alert_id,
@@ -1069,9 +1091,15 @@ class GoldenWindowLiveRunner:
 
     def __init__(self, db, sanbanzu_all, sanbanzu_s, golden_dispatcher, ws_runner, *,
                  cache_dir, reports_dir, golden_reserve_mb=60.0, clock=now,
-                 ws_scope='v4', ws_sanbanzu_scope='all', max_snapshot_attempts=4):
+                 ws_scope='v4', ws_sanbanzu_scope='all', max_snapshot_attempts=4,
+                 board_flush_interval=0.35):
+        self.board_flush_interval = board_flush_interval
         self.db = db
         self.sanbanzu_all = dict(sanbanzu_all or {})
+        self._pin_retry_at = 0
+        self._prepare_threads = []
+        self.live_board = LiveBoardTracker(db, self.sanbanzu_all)
+        self.board_latency = DayLatency()
         self.sanbanzu_s = dict(sanbanzu_s or {})
         self.golden_dispatcher = golden_dispatcher
         self.ws_runner = ws_runner
@@ -1103,18 +1131,43 @@ class GoldenWindowLiveRunner:
         return max(10 * MIB * remaining, self.golden_reserve_bytes * remaining // self._snapshot_slots)
 
     def _ws_tiers(self):
+        return self._with_anomaly_pins(*self._ws_tiers_without_pins())
+
+    def _ws_tiers_without_pins(self):
         extra = tuple(self.sanbanzu_all if self.ws_sanbanzu_scope == 'all' else self.sanbanzu_s)
         full_pool = self.db.rq_watchlist(self.ws_scope, extra_codes=extra)
         s_pool = self.db.rq_watchlist('v4_s', extra_codes=tuple(self.sanbanzu_s))
         mini_pool = [c for c in _core_watchlist(self.db)[:20] if tier_rank(self.db.by_obid[c]['v4_tier']) == 0][:10]
         return full_pool, s_pool, mini_pool
 
+    @property
+    def anomaly_pins(self):
+        return self.live_board.anomaly_pins
+
+    @anomaly_pins.setter
+    def anomaly_pins(self, pins):
+        self.live_board.anomaly_pins = tuple(pins)
+
+    def _pins_need_reconnect(self, accepted, requested, next_tier):
+        missing = set(self.anomaly_pins) - accepted - requested
+        if not missing or next_tier == 'paused' or wall.monotonic() < self._pin_retry_at:
+            return False
+        self._pin_retry_at = wall.monotonic() + 60
+        return True
+
+    def _with_anomaly_pins(self, *pools):
+        return tuple(list(dict.fromkeys([*pool, *self.anomaly_pins])) for pool in pools)
+
     def _select_ws_tier(self, guard, full_pool, s_pool, mini_pool):
+        # Compare base tiers before adding pins so watch-list churn alone
+        # cannot bypass the reconnect cooldown by flipping the quota tier.
+        smaller_core = len(full_pool) > len(s_pool) + 20
+        full_pool, s_pool, mini_pool = self._with_anomaly_pins(full_pool, s_pool, mini_pool)
         reserve = self._reserve_bytes()
         ws_headroom = max(0, guard.available - reserve)
         if guard.persistent_degrade or ws_headroom < 120 * MIB:
             return ('mini', mini_pool) if ws_headroom >= 16 * MIB else ('paused', [])
-        if len(full_pool) > len(s_pool) + 20 and ws_headroom < 350 * MIB:
+        if smaller_core and ws_headroom < 350 * MIB:
             return 's_core', s_pool
         return 'full', full_pool
 
@@ -1228,9 +1281,20 @@ class GoldenWindowLiveRunner:
             if state == 'cooldown':
                 continue
             report = self._pending_reports.get(win_id) or self._capture(sdk, day, guard, spec)
-            if not report:
+
+            def expired():
+                current = self.clock()
+                return current.date().isoformat() != day or current.time() > time.fromisoformat(spec['scan_end'])
+
+            late = expired()
+            if not late and not report:
                 continue
-            result = self.golden_dispatcher.dispatch(report, live=True)
+            if late or expired():
+                self._remaining.discard(scan)
+                result = dict(day=day, window_id=win_id, email_status='expired', reason='已超过黄金窗发送截止时间')
+                LOG.warning('黄金窗 %s expired，停止投递', win_id)
+            else:
+                result = self.golden_dispatcher.dispatch(report, live=True)
             status = result['email_status']
             if status in ('rejected', 'cooldown') and not self.golden_dispatcher.already_sent(day, win_id):
                 self._pending_reports[win_id] = report
@@ -1282,13 +1346,148 @@ class GoldenWindowLiveRunner:
             finally:
                 signal.signal(signal.SIGTERM, previous)
 
+    def _prepare_anomaly_radar(self, sdk, day, guard):
+        from contextlib import closing
+        from .anomaly import build_calendar_rank
+        from .official_notices import sync_notices_to_store
+        from .providers.rqsdk import RqsdkProvider
+        from .storage import Store
+
+        root = self.cache_dir.parent
+        path = root / 'anomaly_anchors' / (day+'.json.gz')
+        try:
+            if self._stop.is_set():
+                return
+            cached = load_anchors(path, day)
+            with closing(Store(root)) as store:
+                verified = set(store.get_official_notice_days(before=day))
+                try:
+                    prepared = None if cached else store.cache_get('rqsdk:prepared:v2:'+day)
+                    if cached:
+                        dates = list(cached[1])
+                    elif prepared:
+                        dates = prepared['trading_dates']
+                    else:
+                        start = (date.fromisoformat(day)-timedelta(days=90)).isoformat()
+                        dates = RqsdkProvider({}, store, client=sdk, stop=self._stop).trading_dates(start, day)
+                    missing = [d for d in dates if d < day][-30:]
+                    missing = [d for d in missing if d not in verified]
+                    if missing:
+                        # State rebuild also needs the successors of older stored notices.
+                        first = min((r['day'] for r in store.get_official_notices()), default=dates[0])
+                        if first < dates[0]:
+                            dates = RqsdkProvider({}, store, client=sdk, stop=self._stop).trading_dates(first, day)
+                        if self._stop.is_set():
+                            return
+                        sync_notices_to_store(store, missing, trading_dates=dates, stop=self._stop)
+                        verified.update(missing)
+                except Exception as exc:
+                    LOG.warning('公告未补齐，保留本地记录（%s）', type(exc).__name__)
+                if self._stop.is_set():
+                    return
+                if cached and sorted(verified) == cached[2]:
+                    market, rank, _ = cached
+                else:
+                    if not store.cache_get('rqsdk:prepared:v2:'+day):
+                        reserve = self._reserve_bytes()
+                        headroom = guard.available-reserve
+                        floor = next((n*MIB for n in (350, 120, 16) if headroom >= n*MIB), 0)
+                        if self.clock() >= at(day, '09:30:00') or not guard.try_record(
+                                64*MIB, reserve=reserve+max(floor, guard.normal_reserve)):
+                            if not cached:
+                                return
+                            LOG.warning('公告已更新，等待盘前历史重建')
+                            return
+                    provider = RqsdkProvider({}, store, client=sdk, stop=self._stop)
+                    if self._stop.is_set():
+                        return
+                    snapshot = provider.prepare(day)
+                    market = provider.anchors
+                    sessions = snapshot['trading_dates']
+                    if not any(d > day for d in sessions):
+                        try:
+                            end = (date.fromisoformat(day)+timedelta(days=20)).isoformat()
+                            future = provider.trading_dates(day, end)
+                            sessions = [*sessions, *[d for d in future if d > day][:1]]
+                        except DataError:
+                            LOG.warning('下一交易日待确认，保留序号推演')
+                    rank = build_calendar_rank(sessions)
+                    if not market.stocks:
+                        return
+                    try:
+                        if self._stop.is_set():
+                            return
+                        save_anchors(path, market, rank, verified)
+                    except OSError:
+                        LOG.warning('无法写入盘前雷达缓存')
+                notices = store.get_official_notices()
+                status = store.official_notice_status()
+            radar = evaluate_anomaly_radar(market, rank, {}, {}, notices, load_anomaly_watchlists(root),
+                                           notice_status=status, updated_at=millis(self.clock()))
+            if self._stop.is_set():
+                return
+            self.anomaly_pins = pinned_codes(radar)
+            self.live_board.anomaly_context = dict(precomputed=market, rank=rank, data_dir=root,
+                                                   official_notices=notices, notice_status=status,
+                                                   background=True, initial=radar)
+            # A separate file avoids racing the main board's background writer.
+            extra = set(self.anomaly_pins)-set(self._ws_tiers_without_pins()[0])
+            supplement = root/'board_static'/(day+'.radar.json.gz')
+            if extra and self.clock() < at(day, '09:30:00') and not supplement.exists():
+                reserve = self._reserve_bytes()
+                floor = next((n*MIB for n in (350, 120, 16) if guard.available-reserve >= n*MIB), 0)
+                if guard.try_record(2*MIB, reserve=reserve+max(floor, guard.normal_reserve)):
+                    data = collect_static(sdk, day, sorted(extra), {}, stop=self._stop)
+                    if not self._stop.is_set():
+                        save_static(supplement, day, data)
+        except Exception as exc:
+            LOG.warning('跳过异动雷达准备（%s）', type(exc).__name__)
+
+    def _prepare_board(self, sdk, day, guard, pool):
+        path = self.cache_dir.parent / 'board_static' / (day + '.json.gz')
+        try:
+            if self._stop.is_set():
+                return
+            cached = load_static(path, day)
+            if (isinstance(cached.get('stocks'), dict) and cached['stocks'] and not cached.get('is_demo')
+                    and all(isinstance(row, dict) for row in cached['stocks'].values())):
+                if self._stop.is_set():
+                    return
+                self.live_board.static_meta = cached['stocks']
+                return
+            if self.clock() >= at(day, '09:30:00'):
+                LOG.warning('已开盘，跳过米筐底表补拉')
+                return
+            reserve = self._reserve_bytes()
+            headroom = guard.available - reserve
+            # Optional history must not itself force a WS tier change.
+            minimum = next((n*MIB for n in (350, 120, 16) if headroom >= n*MIB), 0)
+            if not guard.try_record(8*MIB, reserve=reserve+max(minimum, guard.normal_reserve)):
+                LOG.warning('配额不足，跳过行情底表')
+                return
+            data = collect_static(sdk, day, pool, BOARD_INDICES, stop=self._stop)
+            if self._stop.is_set():
+                return
+            save_static(path, day, data)
+            self.live_board.static_meta = data
+        except Exception as exc:
+            LOG.warning('跳过行情底表（%s）', type(exc).__name__)
+
     def _run_live(self, sdk, day, guard):
         if day != self.clock().date().isoformat():
             raise DataError('实时模式仅允许北京时间当日；演练请用 --mode preview')
         if not safe_call(sdk.get_trading_dates, day, day):
             raise DataError('米筐交易日历确认当日不开市')
         guard.require_initial_quota()
-        full_pool, s_pool, mini_pool = self._ws_tiers()
+        full_pool, s_pool, mini_pool = self._ws_tiers_without_pins()
+        for name, target, extra in (('anomaly-radar', self._prepare_anomaly_radar, ()),
+                                    ('board-static', self._prepare_board, (full_pool,))):
+            thread = Thread(target=target, args=(sdk, day, guard, *extra), name=name, daemon=True)
+            try:
+                thread.start()
+                self._prepare_threads.append(thread)
+            except RuntimeError:
+                LOG.warning('准备线程 %s 不可用，跳过', name)
         LOG.info('启动【4 黄金窗邮件 + 4 小时 V4/三板组实时推送】双通道监控：WS 满配 %s 只（S级降档 %s 只，保留 %.0f MiB 给黄金窗邮件）',
                  len(full_pool), len(s_pool), self._reserve_bytes() / MIB)
 
@@ -1301,6 +1500,12 @@ class GoldenWindowLiveRunner:
                     self._stop.set()
                     worker.result()
         finally:
+            self._stop.set()
+            deadline = wall.monotonic() + 2
+            for thread in self._prepare_threads:
+                thread.join(max(0, deadline - wall.monotonic()))
+                if thread.is_alive():
+                    LOG.warning('准备线程 %s 尚未退出', thread.name)
             telemetry_path = self.write_telemetry(day, guard)
         return {
             'mode': 'golden_live',
@@ -1338,28 +1543,64 @@ class GoldenWindowLiveRunner:
             self.write_telemetry(day, guard)
 
     def _run_ws_segment(self, sdk, day, end, tier_name, pool, guard, full_pool, s_pool, mini_pool):
-        ids = {*INDEX_NAMES, *pool}
+        ids = {*BOARD_INDICES, *STATUTORY_INDICES, *pool}
+        pins_at_start = set(self.anomaly_pins)
+        ids.update(pins_at_start)
         ws = RqLiveWsClient(timeout=5)
         accounted = 0
         self.tier_history.append({'time': millis(self.clock()), 'tier': tier_name, 'stocks': len(pool)})
-        LOG.info('连接米筐 WebSocket 实时主动推送：档位=%s，订阅 %s 只股票 + 4 指数（静默测延迟，不发盘中刷屏邮件）',
+        LOG.info('连接米筐 WebSocket 实时主动推送：档位=%s，订阅 %s 只股票 + 最多 7 指数（静默测延迟，不发盘中刷屏邮件）',
                  tier_name, len(pool))
         try:
             ws.connect()
             ws.authenticate(live_token())
-            subscribed = ws.subscribe(sorted('tick_' + c for c in ids)).get('subscribed') or []
-            accepted = {c.removeprefix('tick_') for c in subscribed}.intersection(ids)
+            accepted = set()
+            for channels in (ids, ids-STATUTORY_INDICES.keys(), ids-STATUTORY_INDICES.keys()-{'000688.XSHG'}):
+                try:
+                    subscribed = ws.subscribe(sorted('tick_' + c for c in channels)).get('subscribed') or []
+                except DataError:
+                    continue
+                accepted.update({c.removeprefix('tick_') for c in subscribed}.intersection(ids))
+                if SH_INDEX in accepted and (not pool or accepted.intersection(pool)):
+                    break
+            # A successful response may acknowledge only part of the request.
+            # Retry each index separately and group pins to bound socket round trips.
+            for _ in range(2):
+                groups = [{c} for c in sorted((BOARD_INDICES.keys() | STATUTORY_INDICES.keys()) - accepted)]
+                if pins_at_start - accepted:
+                    groups.append(pins_at_start - accepted)
+                if not groups:
+                    break
+                for group in groups:
+                    try:
+                        subscribed = ws.subscribe(sorted('tick_'+c for c in group)).get('subscribed') or ()
+                        accepted.update(c.removeprefix('tick_') for c in subscribed if c.removeprefix('tick_') in group)
+                    except WsQuotaExceeded:
+                        raise
+                    except (DataError, OSError):
+                        continue
+            missing_indices = sorted(STATUTORY_INDICES.keys() - accepted)
+            missing_pins = sorted(pins_at_start - accepted)
+            self.tier_history[-1].update(requested_count=len(ids), accepted_count=len(accepted),
+                                         statutory_complete=not missing_indices, missing_statutory=missing_indices,
+                                         missing_pins=missing_pins, missing_board=sorted(BOARD_INDICES.keys()-accepted))
+            if ids - accepted:
+                LOG.warning('WS 订阅覆盖不足 %d/%d，缺法定基准 %s，缺必盯股 %s',
+                            len(accepted), len(ids), missing_indices, missing_pins)
             if SH_INDEX not in accepted or (pool and not accepted.intersection(pool)):
                 raise DataError('米筐未确认上证指数或股票频道订阅')
+            self.live_board.retain_channels(accepted)
             batch = {}
             step = wall.monotonic() + 3
+            board_batch = {}
+            board_step = wall.monotonic() + self.board_flush_interval
             last_feed = wall.monotonic()
             while not self._stop.is_set() and self.clock() < end:
                 # Allow for the next 64 KiB socket read including our 25% accounting margin.
                 if not self._ws_allows(guard, int((ws.wire_bytes - accounted + 65536) * 1.25)):
                     LOG.info('WS 接近预留保护线，主动断开并检查是否降档')
                     break
-                ws.sock.settimeout(min(0.5, max(0.05, step - wall.monotonic())))
+                ws.sock.settimeout(min(0.15, max(0.02, min(step, board_step) - wall.monotonic())))
                 msg = None
                 try:
                     msg = ws.recv_json()
@@ -1369,13 +1610,16 @@ class GoldenWindowLiveRunner:
                     last_feed = wall.monotonic()
                     row = msg['data'] | {'channel': msg.get('channel')} if isinstance(msg.get('data'), dict) else msg
                     feed_now = self.clock()
-                    quote = quote_from_row(row, feed_now)
+                    quote = quote_from_row(row, feed_now, keep_invalid_reference=True)
                     if quote and quote.code in accepted:
                         lag_ms = (feed_now - quote.tick_time).total_seconds() * 1000
                         if 0 <= lag_ms <= 60000:
                             self.ws_runner.ws_lags_ms.append(round(lag_ms, 1))
-                        if quote.code not in batch or quote.tick_time > batch[quote.code].tick_time:
+                            self.board_latency.add(round(lag_ms, 1))
+                        if quote.pre_close > 0 and (quote.code not in batch or quote.tick_time > batch[quote.code].tick_time):
                             batch[quote.code] = quote
+                        if quote.code not in board_batch or quote.tick_time > board_batch[quote.code].tick_time:
+                            board_batch[quote.code] = quote
 
                 estimated = int((ws.wire_bytes - accounted) * 1.25)
                 due = wall.monotonic() >= step
@@ -1385,8 +1629,25 @@ class GoldenWindowLiveRunner:
                 if due:
                     received = self.clock()
                     if batch:
-                        self.ws_runner.process(batch.values(), received, received,
-                                               f'WS主动推送({tier_name}) · {len(accepted)} 频道')
+                        strategy_quotes = [q for c, q in batch.items() if c != '000688.XSHG' and c not in STATUTORY_INDICES]
+                        if strategy_quotes:
+                            self.ws_runner.process(strategy_quotes, received, received,
+                                                   f'WS主动推送({tier_name}) · {len(accepted)} 频道')
+                if (due and batch) or (board_batch and wall.monotonic() >= board_step):
+                    flush_now = received if due else self.clock()
+                    try:
+                        self.live_board.ingest(
+                            board_batch.values(), flush_now, mode='live', is_demo=False, tier=tier_name,
+                            subscribed_count=len(accepted), frames=self.ws_runner.frames,
+                            latency_stats=self.board_latency.supplement(self.ws_runner.latency_stats()),
+                            quota_usage=guard.usage())
+                        self.live_board.write_snapshot(self.reports_dir, day)
+                    except (OSError, ValueError, TypeError) as exc:
+                        LOG.warning('实时对表快照更新失败（%s）', type(exc).__name__)
+                    board_batch.clear()
+                    board_step = wall.monotonic() + self.board_flush_interval
+                if due:
+                    if batch:
                         batch.clear()
                         if self.ws_runner.frames % 20 == 0 and self.ws_runner.ws_lags_ms:
                             lat = self.ws_runner.latency_stats()
@@ -1395,6 +1656,8 @@ class GoldenWindowLiveRunner:
                                      guard.estimated_bytes / MIB)
                             self.write_telemetry(day, guard)
                     next_tier, _ = self._select_ws_tier(guard, full_pool, s_pool, mini_pool)
+                    if self._pins_need_reconnect(accepted, pins_at_start, next_tier):
+                        break
                     if next_tier != tier_name:
                         LOG.warning('WS 流量保护触发自动平滑降档：%s → %s（确保全天不断流且保底 4 封邮件）',
                                     tier_name, next_tier)
@@ -1562,7 +1825,15 @@ def run_command(args, cfg):
             )
             res = dispatcher.dispatch(report, live=False)
             previews.append({k: res[k] for k in ('window_id', 'window_title', 'subject', 'email_status', 'html', 'json')})
-        return {'mode': 'preview', 'day': day, 'count': len(previews), 'previews': previews, 'ledger': str(ledger_path)}
+        meta = {}
+        preview = build_preview_live_board(db, sanbanzu_all, day, static_meta=meta)
+        path = data_dir / 'board_static' / (day + '.json.gz')
+        if path.exists() and not load_static(path, day).get('is_demo'):
+            path = path.parent / (day + '.demo.json.gz')
+        save_static(path, day, meta, demo=True)
+        board_path = write_board(reports_dir, day, preview)
+        return {'mode': 'preview', 'day': day, 'live_board': str(board_path), 'board_static': str(path),
+                'count': len(previews), 'previews': previews, 'ledger': str(ledger_path)}
 
     if args.mode == 'daemon':
         return run_daemon(args, cfg, db, sanbanzu_all, sanbanzu_s,
@@ -1583,6 +1854,59 @@ def run_command(args, cfg):
         ws_scope=args.ws_scope, ws_sanbanzu_scope=args.ws_sanbanzu_scope,
     )
     return live_runner.run_live(sdk, day, guard)
+
+
+def _retry_backfill(ledger_path, day, sdk, clock, stop):
+    for attempt, delay in enumerate((0, 15, 60), 1):
+        if stop.is_set() or (delay and stop.wait(delay)):
+            return False
+        try:
+            result = backfill_ledger(ledger_path, day, lambda: sdk, clock=clock)
+            if result.get('pending') == 0 and isinstance(result.get('real_outcomes'), dict):
+                LOG.info('%s 盘后回填完成，第 %d 次，real_outcomes=%s', day, attempt, result['real_outcomes'])
+                return True
+            LOG.warning('%s 第 %d 次回填仍有缺失，pending=%s', day, attempt, result.get('pending'))
+        except Exception as exc:
+            LOG.warning('%s 第 %d 次回填失败（%s）', day, attempt, type(exc).__name__)
+    LOG.error('%s 盘后回填未完成，已达重试上限', day)
+    return False
+
+
+def _load_watch_db(path):
+    db = MonsterDB(path)
+    if (not all(isinstance(v, dict) for v in (db.meta, db.sectors, db.industries, db.concepts))
+            or None in db.by_obid or not db.rq_watchlist('all')):
+        raise ValueError('股票库结构无效')
+    _core_watchlist(db)  # Validate the fields used for WS tier selection.
+    return db
+
+
+def _load_watch_pool(path):
+    pool = load_sanbanzu_pool(path, 'all')
+    if not pool:
+        raise ValueError('三板组池无有效股票')
+    return pool, {k: v for k, v in pool.items() if v.get('tier') == 'S级'}
+
+
+def _reload_watch_file(path, versions, loader, previous):
+    if not path:
+        return previous
+    path = Path(path)
+    try:
+        stat = path.stat()
+        version = (stat.st_mtime_ns, stat.st_size)
+        if versions.get(path) == version:
+            return previous
+        candidate = loader(path)
+        stat = path.stat()
+        if version != (stat.st_mtime_ns, stat.st_size):
+            raise ValueError('加载期间文件变化')
+    except Exception as exc:
+        LOG.warning('%s 重载失败，保留上一有效版本 (%s)', path.name, type(exc).__name__)
+        return previous
+    versions[path] = version
+    LOG.info('%s 已重载', path.name)
+    return candidate
 
 
 def run_daemon(args, cfg, db, sanbanzu_all, sanbanzu_s, *,
@@ -1620,7 +1944,12 @@ def run_daemon(args, cfg, db, sanbanzu_all, sanbanzu_s, *,
             LOG.info('云端米筐授权核验通过：已用 %.1f MiB / 日上限 %.1f MiB，剩余有效期 %s 天',
                      used_mb, limit_mb, q.get('remaining_days', '—'))
 
+            versions = {}
+            checked_day = None
+            db_path = getattr(args, 'db_path', None) or Path(data_dir) / 'monster_dual_layer_db.json'
+            pool_path = getattr(args, 'sanbanzu_pool', DEFAULT_SANBANZU)
             backfilled_days = set()
+            exhausted_days = set()
             logged_wait_key = None
             while not stop.is_set():
                 current = clock()
@@ -1633,10 +1962,10 @@ def run_daemon(args, cfg, db, sanbanzu_all, sanbanzu_s, *,
                     continue
 
                 next_morning = at((current.date() + timedelta(days=1)).isoformat(), '08:50:00')
-                if not is_open or (day in backfilled_days and current >= at(day, '15:06:00')) or current >= at(day, '15:30:00'):
+                if not is_open or (day in (backfilled_days | exhausted_days) and current >= at(day, '15:06:00')) or current >= at(day, '15:30:00'):
                     key = (day, 'sleep')
                     if logged_wait_key != key:
-                        LOG.info('今日 %s %s，静默休眠至明日 08:50', day, '非交易日' if not is_open else '已收盘完成')
+                        LOG.info('今日 %s %s，静默休眠至明日 08:50', day, '非交易日' if not is_open else '回填未完成' if day in exhausted_days else '已收盘')
                         logged_wait_key = key
                     _sleep_until(next_morning)
                     continue
@@ -1652,6 +1981,11 @@ def run_daemon(args, cfg, db, sanbanzu_all, sanbanzu_s, *,
                         break
 
                 if clock() < at(day, '15:00:50'):
+                    if checked_day != day:
+                        db = _reload_watch_file(db_path, versions, _load_watch_db, db)
+                        sanbanzu_all, sanbanzu_s = _reload_watch_file(
+                            pool_path, versions, _load_watch_pool, (sanbanzu_all, sanbanzu_s))
+                        checked_day = day
                     guard = QuotaGuard(sdk.user.get_quota, args.daily_budget_mb, args.safety_floor_mb)
                     golden_dispatcher = GoldenEmailDispatcher(cfg, send_email=args.send_email, ledger_path=ledger_path,
                                                               reports_dir=reports_dir, mode='golden_live', clock=clock)
@@ -1679,12 +2013,10 @@ def run_daemon(args, cfg, db, sanbanzu_all, sanbanzu_s, *,
                 if not stop.is_set() and day not in backfilled_days:
                     _sleep_until(at(day, '15:06:00'))
                     if not stop.is_set():
-                        try:
-                            res = backfill_ledger(ledger_path, day, lambda: sdk, clock=clock)
-                            LOG.info('当日 %s 盘后收益率回填完成：real_outcomes=%s', day, res.get('real_outcomes'))
-                        except Exception as exc:
-                            LOG.warning('当日 %s 盘后回填跳过或失败：%s', day, exc)
-                        backfilled_days.add(day)
+                        if _retry_backfill(ledger_path, day, sdk, clock, stop):
+                            backfilled_days.add(day)
+                        elif not stop.is_set():
+                            exhausted_days.add(day)
             return {'mode': 'daemon', 'status': 'stopped'}
         finally:
             if current_thread() is main_thread():

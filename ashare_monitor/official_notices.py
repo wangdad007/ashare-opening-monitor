@@ -1,7 +1,7 @@
 """Exchange announcements and independent, authoritative reset calibration."""
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 import json
 from pathlib import Path
 import re
@@ -301,7 +301,7 @@ def _states(notices, rank):
     return states
 
 
-def sync_notices_to_store(store, days, cache_dir=None, offline=False, trading_dates=None):
+def sync_notices_to_store(store, days, cache_dir=None, offline=False, trading_dates=None, *, stop=None):
     days = sorted(set(days))
     existing = store.get_official_notices()
     if not days:
@@ -309,14 +309,21 @@ def sync_notices_to_store(store, days, cache_dir=None, offline=False, trading_da
     bounds = days + [r['day'] for r in existing]
     if trading_dates is None:
         start, last = min(bounds), max(bounds)
-        end = min((date.fromisoformat(last) + timedelta(days=14)).isoformat(), last[:4] + '-12-31')
+        from .calendar import next_exchange_session
+        end = next_exchange_session(last)
         rank = build_calendar_rank(start_day=start, end_day=end)
     else:
         rank = build_calendar_rank(trading_dates)
     for day in days:
         if rank.next_trading_day(day) is None or day not in rank:
             raise DataError('公告同步需要交易日及下一交易日：' + day)
-    imported = [asdict(row) for day in days for row in fetch_official_day(day, cache_dir, offline)]
+    imported = []
+    for day in days:
+        if stop is not None and stop.is_set():
+            raise DataError('公告准备已停止')
+        imported.extend(asdict(row) for row in fetch_official_day(day, cache_dir, offline))
+    if stop is not None and stop.is_set():
+        raise DataError('公告准备已停止')
     with store.db:
         store.db.execute('BEGIN IMMEDIATE')
         existing = store.get_official_notices()

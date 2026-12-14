@@ -93,6 +93,7 @@ def backfill_ledger(path, day, connect, *, clock=now):
                         bars[r.get('order_book_id')].append((ts, price))
             for series in bars.values():
                 series.sort()
+        pending = 0
         updated = 0
         for row in eligible:
             offsets = {'5m': timedelta(minutes=5), '30m': timedelta(minutes=30), 'close': None}
@@ -108,6 +109,9 @@ def backfill_ledger(path, day, connect, *, clock=now):
                     if horizon <= entry_time:
                         continue
                     value = _minute_outcome(bars[rq_id(code)], horizon, entry, close=h == 'close')
+                    if not value and horizon <= at(day, '15:00:00') and not (
+                            at(day, '11:30:00') < horizon < at(day, '13:00:00')):
+                        pending += 1
                     if value:
                         outcomes[code] = value
                         changed = True
@@ -125,5 +129,5 @@ def backfill_ledger(path, day, connect, *, clock=now):
                                   for r in ledger).encode())
     for counts in (*summary.values(), *real.values()):
         counts['positive_rate'] = counts['positive'] / counts['samples'] if counts['samples'] else None
-    return {'mode': 'backfill-ledger', 'day': day, 'eligible_alerts': len(eligible), 'updated_alerts': updated,
+    return {'mode': 'backfill-ledger', 'day': day, 'eligible_alerts': len(eligible), 'updated_alerts': updated, 'pending': pending,
             'outcomes': summary, 'real_outcomes': real, 'ledger': str(path)}

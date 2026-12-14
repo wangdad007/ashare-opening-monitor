@@ -108,7 +108,12 @@ class OfficialNotices(unittest.TestCase):
         def anchored():
             return prepare_anchors(snap, DEMO_DAY, at(DEMO_DAY, '09:30:00'), self.store).stocks[code]
 
-        # No notices: keep the externally seeded legacy floor for both groups.
+        # No verified sessions: ignore even an externally seeded floor.
+        self.assertEqual(len(anchored().s3_anchors), 30)
+        # Thirty verified empty sessions permit the legacy fallback.
+        with self.store.db:
+            self.store.db.executemany('INSERT OR IGNORE INTO official_notice_days VALUES (?,0)',
+                                      [(d,) for d in snap['trading_dates'][-31:-1]])
         self.assertEqual([w.start_day for w in anchored().s3_anchors], [DEMO_DAY])
         # The immediately preceding session is verified, so the old fast path
         # would reuse its persisted S2/S3 floor and miss the cross-S2 window.
@@ -123,7 +128,7 @@ class OfficialNotices(unittest.TestCase):
         self.assertIn(previous, [w.start_day for w in result.s3_anchors])
         self.assertEqual(self.store.get_anomaly_states()[code], legacy)  # Read path does not rewrite the DB.
 
-        # An explicitly blank V3 floor is not legacy; don't replay it.
+        # A complete verified window permits reuse of a non-legacy floor.
         self.store.save_anomaly_state(dict(legacy, s3_reset_day=''))
         with patch.object(self.store, 'get_official_notices', wraps=self.store.get_official_notices) as load:
             self.assertEqual(len(anchored().s3_anchors), 30)
@@ -171,3 +176,38 @@ class OfficialNotices(unittest.TestCase):
         # resetting ord_reset_day to dates[-1] (= DEMO_DAY) so only today's 1-day anchor remains!
         self.assertEqual([w.start_day for w in anchors.stocks['600825.SH'].a1_anchors], [DEMO_DAY])
         self.assertEqual(len(anchors.stocks['600825.SH'].s1_plus_prior), 2)
+
+
+    def test_cross_year_notice_successor(self):
+        last, successor = '2026-12-31', '2027-01-04'
+        notice = OfficialNotice(last, '600825.SH', 'A1+', '测试', last, last, 21., 'fixture', '')
+        record = dict(sources=['fixture'], verified_at=last, valid_from='2027-01-01', valid_until='2027-12-31',
+                      closures=[['2027-01-01', '2027-01-03']], previous_year_last_session=last)
+        with patch('ashare_monitor.official_notices.fetch_official_day', return_value=[notice]):
+            with patch('ashare_monitor.calendar.read_json', side_effect=lambda path:
+                       record if '2027' in path.name else json.loads(path.read_text())):
+                sync_notices_to_store(self.store, [last], offline=True)
+            self.assertEqual(self.store.get_anomaly_states()['600825.SH']['ord_reset_day'], successor)
+            sync_notices_to_store(self.store, [last], offline=True, trading_dates=[last, '2027-01-05'])
+            self.assertEqual(self.store.get_anomaly_states()['600825.SH']['ord_reset_day'], '2027-01-05')
+
+    def test_middle_gap_replays_even_when_previous_verified(self):
+        from ashare_monitor.common import at
+        from ashare_monitor.engine import prepare_anchors
+        from ashare_monitor.providers.demo import DEMO_DAY, demo_snapshot
+        snap = demo_snapshot()
+        snap['mode'] = 'live'
+        dates = snap['trading_dates']
+        gap, previous = dates[-3:-1]
+        stock = dict(snap['stocks'][9], code='600825.SH', exchange='SH')
+        snap['stocks'] = [stock]
+        for row in stock['daily']:
+            if row['date'] in (dates[-4], gap, previous):
+                row.update(close=11., pre_close=10.)
+        with self.store.db:
+            self.store.db.executemany('INSERT INTO official_notice_days VALUES (?,0)',
+                                      [(d,) for d in dates[-31:-1] if d != gap])
+        self.store.save_anomaly_state(dict(code=stock['code'], ord_reset_day=DEMO_DAY, s3_reset_day=''))
+        a = prepare_anchors(snap, DEMO_DAY, at(DEMO_DAY, '09:30:00'), self.store).stocks[stock['code']]
+        self.assertEqual([d for d, _ in a.s1_plus_prior], [gap])
+        self.assertEqual([w.start_day for w in a.a1_anchors], [DEMO_DAY, previous])

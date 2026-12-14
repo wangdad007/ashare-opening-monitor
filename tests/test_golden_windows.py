@@ -85,8 +85,37 @@ class TestGoldenWindows(unittest.TestCase):
                     batch[i] = replace(batch[i], tick_time=ts - timedelta(seconds=1))
                 with self.assertRaisesRegex(DataError, '时间过早'):
                     validate_golden_snapshot(batch, DAY, 4, window_id=win, is_baseline=baseline)
-                batch[0] = replace(batch[0], tick_time=ts)
+                for i in range(2):
+                    batch[i] = replace(batch[i], tick_time=ts)
                 self.assertTrue(validate_golden_snapshot(batch, DAY, 4, window_id=win, is_baseline=baseline))
+
+    def test_each_index_and_pool_freshness(self):
+        frame = self.frames['1431'][0]
+        batch = frame[:17] + frame[-4:]
+        for index in range(-4, 0):
+            for ts in ('10:00:00', '14:36:01'):
+                bad = batch.copy()
+                bad[index] = replace(bad[index], tick_time=at(DAY, ts))
+                with self.assertRaisesRegex(DataError, '指数'):
+                    validate_golden_snapshot(bad, DAY, 20, window_id='1431')
+        stale = [replace(q, tick_time=at(DAY, '11:30:00')) for q in frame[:8]]
+        with self.assertRaisesRegex(DataError, '9/20'):
+            validate_golden_snapshot(stale + batch[8:], DAY, 20, window_id='1431')
+        clean = validate_golden_snapshot(stale[:1] + frame[1:20] + frame[-4:], DAY, 20, window_id='1431')
+        self.assertNotIn(stale[0], clean)
+
+    def test_expired_after_capture_or_before_dispatch(self):
+        for deadline in (at(DAY, '09:28:31'), at('2026-12-15', '09:25:15')):
+            for clocks in ([self.current, deadline], [self.current, self.current, deadline]):
+                self.live.done_windows.clear()
+                self.live._remaining.add('scan:0925')
+                self.live.clock = Mock(side_effect=clocks)
+                with patch.object(self.live, '_capture', return_value={'window_id': '0925'}), patch.object(
+                        self.dispatcher, 'dispatch') as send:
+                    result = self.live.check_golden_windows(Mock(), DAY, self.guard, force=True)
+                send.assert_not_called()
+                self.assertEqual(result[0]['email_status'], 'expired')
+                self.assertNotIn('0925', self.live._pending_reports)
 
     def test_sending_visible_before_connect_and_private_envelope(self):
         d = self.dispatcher
@@ -298,18 +327,34 @@ class TestGoldenWindows(unittest.TestCase):
                         data=dict(datetime=self.current - timedelta(milliseconds=120), last=10, prev_close=10))
 
         ws.recv_json.side_effect = feed
-        with patch.object(self.live, '_fetch_full_market', return_value=(self.frames['0925'][0], self.current)), patch(
+        with patch.object(self.live, '_prepare_anomaly_radar'), patch.object(self.live, '_prepare_board'), patch.object(
+                self.live, '_fetch_full_market', return_value=(self.frames['0925'][0], self.current)), patch(
                 'ashare_monitor.golden_windows._send_golden_email', side_effect=send), patch(
                 'ashare_monitor.golden_windows.RqLiveWsClient', return_value=ws), patch(
                 'ashare_monitor.golden_windows.live_token', return_value='mock'), patch(
                 'ashare_monitor.golden_windows.signal.signal', return_value=signal.SIG_DFL) as install_signal:
             result = self.live.run_live(Mock(), DAY, self.guard)
             install_signal.assert_called_with(signal.SIGTERM, signal.SIG_DFL)
+        self.assertTrue(self.live._stop.is_set())
+        self.assertEqual(len(self.live._prepare_threads), 2)
+        self.assertFalse(any(t.is_alive() for t in self.live._prepare_threads))
         self.assertEqual(list(self.live.ws_runner.ws_lags_ms), [120] * 3)
         self.assertEqual(read_ledger(self.dispatcher.path)[0]['email_status'], 'sent')
         final = json.loads(Path(result['telemetry']).read_text())
         self.assertEqual(final['golden_windows'][0]['email_status'], 'sent')
         self.assertEqual(final['ws_latency_ms']['samples'], 3)
+
+    def test_preparation_stops_before_followup_requests_or_writes(self):
+        sdk = Mock()
+        self.guard.require_initial_quota()
+        def stop_during_shares(*args, **kwargs):
+            self.live._stop.set()
+            return []
+        sdk.get_shares.side_effect = stop_during_shares
+        self.live._prepare_board(sdk, DAY, self.guard, ['600000.XSHG'])
+        sdk.get_shares.assert_called_once()
+        sdk.get_price.assert_not_called()
+        self.assertFalse((self.folder/'board_static').exists())
 
     def test_all_live_entries_conflict_before_calendar_lookup(self):
         sdk = Mock()
@@ -524,7 +569,7 @@ class TestGoldenWindows(unittest.TestCase):
              patch('ashare_monitor.golden_windows.signal.signal', side_effect=fake_signal), \
              patch('ashare_monitor.golden_windows.Event.wait', new=fake_wait), \
              patch.object(GoldenWindowLiveRunner, '_run_live', autospec=True, side_effect=fake_run_live) as run_live, \
-             patch('ashare_monitor.golden_windows.backfill_ledger', return_value={'real_outcomes': {}}) as backfill:
+             patch('ashare_monitor.golden_windows.backfill_ledger', return_value={'pending': 0, 'real_outcomes': {}}) as backfill:
             res = run_daemon(
                 args, self.cfg, self.db, self.sbz_all, self.sbz_s,
                 data_dir=self.folder, reports_dir=self.folder,
@@ -539,3 +584,33 @@ class TestGoldenWindows(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_backfill_retries_incomplete_and_can_stop(tmp_path):
+    from ashare_monitor import golden_windows as gw
+    stop = Mock()
+    stop.is_set.return_value = stop.wait.return_value = False
+    args = (tmp_path/'ledger', DAY, Mock(), Mock(), stop)
+    with patch.object(gw, 'backfill_ledger', side_effect=[
+            TimeoutError(), dict(pending=1, real_outcomes={}), dict(pending=0, real_outcomes={})]) as fill:
+        assert gw._retry_backfill(*args) and fill.call_count == 3
+        assert [c.args[0] for c in stop.wait.call_args_list] == [15, 60]
+    with patch.object(gw, 'backfill_ledger', side_effect=TimeoutError()) as fill:
+        assert not gw._retry_backfill(*args) and fill.call_count == 3
+        stop.wait.return_value = True
+        assert not gw._retry_backfill(*args) and fill.call_count == 4
+
+
+def test_backfill_reports_missing_then_fills_only_gaps(tmp_path):
+    from ashare_monitor.surge_history import backfill_ledger
+    code = '600000.XSHG'
+    path = tmp_path/'ledger'
+    path.write_text(json.dumps(dict(day=DAY, mode='golden_live', email_status='sent', entry_prices={code: 10},
+                                    tick_time=at(DAY, '10:00:00').isoformat(), outcomes={})))
+    sdk = Mock()
+    def run(times):
+        sdk.get_price.return_value = [dict(order_book_id=code, datetime=at(DAY, t), close=11) for t in times]
+        return backfill_ledger(path, DAY, lambda: sdk, clock=lambda: at(DAY, '15:06:00'))
+    assert run(['10:05:00'])['pending'] == 2
+    assert run(['10:30:00', '15:00:00'])['pending'] == 0
+    assert len(read_ledger(path)[0]['outcomes']) == 3

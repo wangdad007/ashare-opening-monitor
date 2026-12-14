@@ -64,6 +64,12 @@ class QuoteTick:
     b1: float | None = None
     b1_v: float | None = None
     trading_phase_code: str | None = None
+    high: float | None = None
+    low: float | None = None
+    a1: float | None = None
+    a1_v: float | None = None
+    bid_vol_sum: float | None = None
+    ask_vol_sum: float | None = None
 
     @property
     def gain_pct(self):
@@ -148,7 +154,8 @@ class Speed3sSurgeFactor:
         self.allow_auction = allow_auction
 
     def measure(self, tick, previous):
-        if previous is None or tick.pre_close <= 0 or previous.tick_time.date() != tick.tick_time.date():
+        if (previous is None or numeric(previous.price) is None or previous.price <= 0
+                or tick.pre_close <= 0 or previous.tick_time.date() != tick.tick_time.date()):
             return None
         seconds = (tick.tick_time - previous.tick_time).total_seconds()
         # Allow exchange timestamp jitter, but never turn a stale quote into a zero-speed sample.
@@ -157,7 +164,7 @@ class Speed3sSurgeFactor:
         if not self.allow_auction and (tick.is_virtual_auction or previous.is_virtual_auction
                                       or tick.tick_time.time() < time(9, 25) or previous.tick_time.time() < time(9, 25)):
             return None
-        speed = (tick.price - previous.price) / tick.pre_close * 100
+        speed = (tick.price - previous.price) / previous.price * 100
         delta = None
         if (not (tick.is_virtual_auction or previous.is_virtual_auction) and tick.amount is not None
                 and previous.amount is not None and tick.amount >= previous.amount):

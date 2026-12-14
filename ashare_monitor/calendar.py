@@ -26,3 +26,12 @@ def exchange_calendar(day, file=None):
         'source': record['sources'],
         'calendar_valid_until': record['valid_until'],
     }
+
+
+def next_exchange_session(day):
+    """Read only through the first verified successor, including across annual files."""
+    cursor = date.fromisoformat(day)
+    while True:
+        cursor += timedelta(days=1)
+        if exchange_calendar(cursor.isoformat())['is_open']:
+            return cursor.isoformat()

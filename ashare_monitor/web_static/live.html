@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>米筐行情</title>
+<link rel="stylesheet" href="/live.css"><script defer src="/live.js"></script>
+</head>
+<body>
+<header>
+<h1><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#225bda"/><path d="M4 18h6l4-10 5 16 4-10h5" fill="none" stroke="white" stroke-width="2.4"/></svg>米筐行情</h1>
+<span id="state">正在读取</span><nav><button id="listView" class="active">行情终端</button><button id="slaView">延迟验收与黄金窗</button></nav>
+<div class="time">北京 <b id="clock">--:--:--.-</b><div id="age"></div></div>
+<div class="tools"><select id="day" aria-label="日期"></select><select id="rate" aria-label="刷新频率"><option value="sse" selected>实时推送 (SSE)</option><option value="0.5">0.5秒</option><option value="1">1秒</option><option value="3">3秒</option><option value="0">暂停</option></select>
+<button id="theme">暗色</button><a href="/">返回旧工作台 ↗</a></div>
+</header>
+<div id="banner" hidden></div>
+<div id="classic">
+<div id="market">
+<div id="filters"><nav id="groups"></nav><input id="search" type="search" aria-label="代码或简称" placeholder="代码 / 简称">
+<select id="speed" aria-label="涨速周期"><option value="speed_5m_pct">涨速:5分(同花顺)</option><option value="speed_1m_pct">涨速:1分</option><option value="speed_3s_pct">涨速:3秒</option></select>
+<small id="coverage"></small></div>
+<div id="radarBar" hidden><nav id="radarTabs"></nav><span id="marks"></span>
+<label><input type="checkbox" class="redline">异动红线</label><small id="rules"></small></div>
+<div id="grid" tabindex="0"><table><thead><tr id="columns"></tr></thead><tbody id="quotes"></tbody></table></div>
+</div>
+<div id="detail">
+<div id="ticker"></div><div id="risk" hidden></div>
+<div class="panel"><div class="strip"><strong>分时</strong><label id="lineSwitch" hidden><input type="checkbox" class="redline">异动红线</label><small id="minSource"></small></div><div id="intraday" class="graph"></div></div>
+<div class="panel"><div class="strip"><nav id="period"></nav><span class="legend"><b>MA5</b> <b>MA10</b> <b>MA20</b></span><small id="barSource"></small></div><div id="candles" class="graph"></div></div>
+<div class="panel" id="linked"><div class="strip"><strong id="related"></strong><nav id="relMode"></nav><small id="relSource"></small></div><div class="graph" id="relPlot"></div></div>
+</div></div>
+<main hidden>
+<section class="sla">
+<div><div class="line"><h2>推送延迟 <small>秒</small></h2><span id="sample"></span></div><div id="plot"></div></div>
+<div><div id="metrics"></div><div id="verdict"></div>
+<div class="tools"><button class="primary" id="share" disabled>复制延迟验收结论</button><span id="notice" role="status"></span></div>
+<textarea hidden readonly id="manualCopy" aria-label="延迟验收结论"></textarea></div>
+</section>
+<div id="indices"></div>
+<section><div class="line"><h2>黄金窗 · 全市场宽度</h2><div id="wins" class="tabs"></div></div>
+<p>全市场统计覆盖沪深 A 股约 5,025 只（不含北交所约 260 只），对照同花顺“全 A 涨跌家数”时需扣除北交所差额。</p>
+<div id="breadth"></div></section>
+</main>
+<footer id="bottom"><div id="indexBar"></div><b id="quality"></b><time id="cn"></time></footer>
+<dialog id="mail"><form method="dialog"><button>关闭预览</button></form><iframe sandbox title="黄金窗邮件"></iframe></dialog>
+</body></html>

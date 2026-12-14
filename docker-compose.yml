@@ -43,11 +43,24 @@ services:
       args:
         INSTALL_RQDATAC: "0"
     restart: unless-stopped
+    environment:
+      # Only host Nginx (Basic Auth + TLS) should reach this isolated network.
+      # Empty token permits live routes only in proxy mode. A token takes precedence.
+      WEB_TRUSTED_PROXY: "${WEB_TRUSTED_PROXY:-1}"
+      WEB_ACCESS_TOKEN: ${WEB_ACCESS_TOKEN:-}
     volumes:
+      - ./ashare_monitor:/app/ashare_monitor:ro
       - ${MONITOR_CONFIG_FILE:-./config.rqsdk.example.json}:/app/config.live.json:ro
-      # SQLite WAL needs writable -shm mapping when reading; web.py opens SQLite with mode=ro and PRAGMA query_only=ON.
-      - ./data:/app/data
+      # Keep SQLite and its rotating WAL/SHM together. Only monitor creates sidecars.
+      - ./data:/app/data:ro
       - ./reports:/app/reports:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [web_proxy]
     ports:
       - "127.0.0.1:8765:8765"
     command: ["python", "-m", "ashare_monitor.web", "--host", "0.0.0.0", "--port", "8765", "--runtime-dir", "/app"]
+
+networks:
+  web_proxy: {}

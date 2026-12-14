@@ -1,7 +1,7 @@
 """Point-in-time validation and candidate-only context for statutory alerts."""
 from datetime import timedelta
 from .common import DataError, at, iso, number, stamp, trade_day
-from .anomaly import (BENCHMARK_BY_EXCHANGE, RULES_VERSION, build_premarket_brief,
+from .anomaly import (BENCHMARK_BY_EXCHANGE, RULES_VERSION, build_calendar_rank, build_premarket_brief,
                       evaluate_intraday_batch, precompute_market_anchors)
 
 
@@ -202,15 +202,13 @@ def prepare_anchors(snapshot, day, cutoff, store=None):
         # never freeze stale notice state across unsynced gap days before `day`.
         latest = store.official_notice_status()['latest_date']
         verified_days = store.get_official_notice_days(before=day)
-        previous_day = None
-        for row in snapshot.get('calendar', ()):
-            if row.get('date') == day and row.get('previous'):
-                previous_day = row['previous']
-                break
-        if previous_day is None and snapshot.get('trading_dates'):
-            prior_dates = [d for d in snapshot['trading_dates'] if d < day]
-            previous_day = max(prior_dates) if prior_dates else None
-        can_use_states = latest is None or (latest < day and previous_day in verified_days)
+        rank = build_calendar_rank(snapshot.get('trading_dates'), snapshot.get('calendar'))
+        required = [d for d in rank if d < day][-30:]
+        can_use_states = (latest is not None and latest < day and len(required) == 30
+                          and set(required).issubset(verified_days))
+        if not can_use_states:
+            for stock in stocks:
+                stock.pop('anomaly_state', None)
         if can_use_states:
             states = store.get_anomaly_states()
         # A legacy S2 floor cannot tell whether a previous notice also reset S3.
