@@ -99,6 +99,7 @@ class RqsdkProvider(MarketDataProvider):
         self.settings = cfg.get('rqsdk', {})
         self.prepared = None
         self.anchors = None
+        self._anchor_payload = None
 
     def _credentials(self):
         return {k: os.getenv(self.settings.get(k + '_env', env), '') for k, env in ENV.items()}
@@ -208,14 +209,37 @@ class RqsdkProvider(MarketDataProvider):
         return {code: sorted(labels) for code, labels in result.items()}
 
     def prepare(self, day):
+        payload, fetched = self._prepare_payload(day)
+        if self._anchor_payload is not payload:
+            anchors = prepare_anchors(payload, day, at(day, '09:29:59'), self.store)
+            self._remember_payload(payload, fetched)
+            self.anchors = anchors
+            self._anchor_payload = payload
+        return payload
+
+    def prepare_radar_display(self, day):
+        """Use current-day metadata for display without advancing the strategy cutoff."""
+        payload, fetched = self._prepare_payload(day)
+        current = now()
+        decision = at(day, '09:29:59')
+        cutoff = max(decision, current) if current.date().isoformat() == day else decision
+        anchors = prepare_anchors(payload, day, cutoff, self.store)
+        self._remember_payload(payload, fetched)
+        return payload, anchors
+
+    def _remember_payload(self, payload, fetched):
+        if fetched:
+            self._check_stop()
+            self.store.cache_set('rqsdk:prepared:v2:' + payload['day'], payload)
+        self.prepared = payload
+
+    def _prepare_payload(self, day):
         if self.prepared and self.prepared['day'] == day:
-            return self.prepared
+            return self.prepared, False
         key = 'rqsdk:prepared:v2:' + day
         cached = self.store.cache_get(key)
         if cached:
-            self.prepared = cached
-            self.anchors = prepare_anchors(cached, day, at(day, '09:29:59'), self.store)
-            return cached
+            return cached, False
         calendar = self.calendar(day)
         if not calendar['is_open']:
             raise DataError('当日为交易所休市日')
@@ -308,11 +332,7 @@ class RqsdkProvider(MarketDataProvider):
                        trading_dates=dates, indexes=indexes, stocks=stocks, market_coverage={'expected':len(stocks)})
         if metadata_at > cutoff:
             payload['premarket_reconstructed_at'] = iso(metadata_at)
-        self.anchors = prepare_anchors(payload, day, cutoff, self.store)
-        self._check_stop()
-        self.store.cache_set(key, payload)
-        self.prepared = payload
-        return payload
+        return payload, True
 
     def snapshot(self, asof):
         cutoff = stamp(asof)

@@ -1360,6 +1360,8 @@ class GoldenWindowLiveRunner:
             cached = load_anchors(path, day)
             with closing(Store(root)) as store:
                 verified = set(store.get_official_notice_days(before=day))
+                previous_failures = set(store.official_notice_status()['failed_days'])
+                required, refreshed = [], []
                 try:
                     prepared = None if cached else store.cache_get('rqsdk:prepared:v2:'+day)
                     if cached:
@@ -1368,38 +1370,39 @@ class GoldenWindowLiveRunner:
                         dates = prepared['trading_dates']
                     else:
                         start = (date.fromisoformat(day)-timedelta(days=90)).isoformat()
-                        dates = RqsdkProvider({}, store, client=sdk, stop=self._stop).trading_dates(start, day)
-                    missing = [d for d in dates if d < day][-30:]
-                    missing = [d for d in missing if d not in verified]
+                        dates = list(build_calendar_rank(start_day=start, end_day=day))
+                    required = [d for d in dates if d < day][-30:]
+                    missing = [d for d in required if d not in verified or d in previous_failures]
                     if missing:
                         # State rebuild also needs the successors of older stored notices.
                         first = min((r['day'] for r in store.get_official_notices()), default=dates[0])
                         if first < dates[0]:
-                            dates = RqsdkProvider({}, store, client=sdk, stop=self._stop).trading_dates(first, day)
+                            earlier = build_calendar_rank(start_day=first, end_day=dates[0])
+                            dates = sorted(set(earlier).union(dates))
                         if self._stop.is_set():
                             return
-                        sync_notices_to_store(store, missing, trading_dates=dates, stop=self._stop)
-                        verified.update(missing)
+                        refreshed = sync_notices_to_store(store, missing, trading_dates=dates, stop=self._stop)['days']
                 except Exception as exc:
                     LOG.warning('公告未补齐，保留本地记录（%s）', type(exc).__name__)
                 if self._stop.is_set():
                     return
-                if cached and sorted(verified) == cached[2]:
+                verified = set(store.get_official_notice_days(before=day))
+                reuse = bool(cached and not refreshed and sorted(verified) == cached[2])
+                if not reuse and not store.cache_get('rqsdk:prepared:v2:'+day):
+                    reserve = self._reserve_bytes()
+                    if guard.available < 64*MIB or not guard.try_record(
+                            64*MIB, reserve=reserve+max(WS_STOP_MARGIN, guard.normal_reserve)):
+                        if not cached:
+                            return
+                        reuse = True
+                        LOG.warning('雷达历史重建额度不足，保留已有锚点')
+                if reuse:
                     market, rank, _ = cached
                 else:
-                    if not store.cache_get('rqsdk:prepared:v2:'+day):
-                        reserve = self._reserve_bytes()
-                        if self.clock() >= at(day, '09:30:00') or not guard.try_record(
-                                64*MIB, reserve=reserve+max(WS_STOP_MARGIN, guard.normal_reserve)):
-                            if not cached:
-                                return
-                            LOG.warning('公告已更新，等待盘前历史重建')
-                            return
                     provider = RqsdkProvider({}, store, client=sdk, stop=self._stop)
                     if self._stop.is_set():
                         return
-                    snapshot = provider.prepare(day)
-                    market = provider.anchors
+                    snapshot, market = provider.prepare_radar_display(day)
                     sessions = snapshot['trading_dates']
                     if not any(d > day for d in sessions):
                         try:
@@ -1419,14 +1422,17 @@ class GoldenWindowLiveRunner:
                         LOG.warning('无法写入盘前雷达缓存')
                 notices = store.get_official_notices()
                 status = store.official_notice_status()
+                status['missing_days'] = [d for d in required if d not in verified]
+                if reuse:
+                    status['anchor_pending_days'] = sorted(verified.difference(cached[2]).union(refreshed))
             radar = evaluate_anomaly_radar(market, rank, {}, {}, notices, load_anomaly_watchlists(root),
-                                           notice_status=status, updated_at=millis(self.clock()))
+                                           notice_status=status, updated_at=millis(self.clock()), premarket=True)
             if self._stop.is_set():
                 return
             self.anomaly_pins = pinned_codes(radar)
             self.live_board.anomaly_context = dict(precomputed=market, rank=rank, data_dir=root,
                                                    official_notices=notices, notice_status=status,
-                                                   background=True, initial=radar)
+                                                   background=True, initial=radar, public_fallback=True)
             # A separate file avoids racing the main board's background writer.
             extra = set(self.anomaly_pins)-set(self._ws_pool())
             supplement = root/'board_static'/(day+'.radar.json.gz')

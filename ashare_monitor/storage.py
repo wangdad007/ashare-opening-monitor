@@ -110,6 +110,7 @@ class Store:
           CREATE TABLE IF NOT EXISTS official_notices (
             day TEXT, code TEXT, rule TEXT, payload TEXT, PRIMARY KEY(day,code,rule));
           CREATE TABLE IF NOT EXISTS official_notice_days (day TEXT PRIMARY KEY, notice_count INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS official_notice_failures (day TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS anomaly_states (code TEXT PRIMARY KEY, payload TEXT);
           CREATE TABLE IF NOT EXISTS evaluations (report_id TEXT, created_at TEXT, payload TEXT);
         ''')
@@ -164,7 +165,8 @@ class Store:
     def official_notice_status(self):
         count, latest = self.db.execute("SELECT COUNT(*),MAX(day) FROM official_notice_days").fetchone()
         states = self.db.execute("SELECT COUNT(*) FROM anomaly_states").fetchone()[0]
-        return dict(synced_days=count, latest_date=latest, states=states)
+        failed = [r[0] for r in self.db.execute("SELECT day FROM official_notice_failures ORDER BY day")]
+        return dict(synced_days=count, latest_date=latest, states=states, failed_days=failed)
 
     def save_scan(self, day, scan, received_at):
         with self.db:

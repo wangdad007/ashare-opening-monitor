@@ -30,11 +30,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .anomaly_radar import COMPACT, attach_radar, evaluate_anomaly_radar, load_anchors, load_anomaly_watchlists
 from .common import DataError
 from .board_static import load_static
-from .live_board import BOARD_INDICES, LATENCY, QUOTA, WINDOWS
+from .live_board import BOARD_INDICES, LATENCY, QUOTA, WINDOWS, covered_market, history_adjustment
 from .surge_factors import INDEX_NAMES, numeric
 from .calendar import exchange_calendar
 from .monster_db import MonsterDB
-from .ref_quotes import fetch_public_reference_quotes, to_tencent_symbol
+from .ref_quotes import fetch_public_reference_quotes, radar_revision, supplement_radar, to_tencent_symbol
 
 from .ref_quotes import fetch_public_minute_chart as _fetch_minute, fetch_public_kline_chart as _fetch_kline, normalize_bar
 
@@ -64,7 +64,7 @@ UNIVERSE_AUDIT_FIELDS = ('target_day', 'checked_at', 'total', 'official_listing_
                          'kpl_matched', 'kpl_match_rate', 'timestamped_quotes')
 SAFE_SETTINGS = ("provider", "poll_seconds", "score_seconds", "min_market_coverage", "max_quote_age_seconds")
 ALERT_FIELDS = ('rule','primary_rule','alert_status','triggered','start','end','binding_start','window_length',
-                'deviation_pct','benchmark_window_pct','trigger_price','safe_price','near_boundary',
+                'theoretical_trigger_price','trigger_gain_pct','today_space_pct','deviation_pct','benchmark_window_pct','trigger_price','safe_price','near_boundary',
                 'distance_to_trigger_pct','s1_count','turnover_sum_pct','turnover_ratio','max_safe_gain_pct',
                 'limit_up_triggers','limit_down_triggers','a1_start','today_turnover_pct')
 SCENARIO_FIELDS = ('index_change_pct', 'trigger_price', 'safe_price', 'limit_up_triggers', 'limit_down_triggers')
@@ -218,8 +218,18 @@ RISK_FIELDS = """
     tomorrow_window_limit tomorrow_safe_gain_pct tomorrow_deviation_pct
     tomorrow_start_day tomorrow_trigger_price tomorrow_safe_price tomorrow_trigger_gain_pct tomorrow_limit_up_triggers
     tomorrow_space_pct tomorrow_day tomorrow_scenario tomorrow_upper_limit tomorrow_pre_close
+    change_pts open_price high low amount lag_ms benchmark_code s1_confirmed_count s1_confirmed_day quote_source yesterday_streak_label theoretical_trigger_price tomorrow_theoretical_trigger_price
+    price_start_day price_window_days price_window_limit price_days_to_roll_off
+    tomorrow_price_start_day tomorrow_price_window_days tomorrow_price_window_limit tomorrow_price_days_to_roll_off
+    s1_projected_count s1_start_day s1_window_days s1_window_limit resumption_start_day
+    tomorrow_s1_count tomorrow_s1_day tomorrow_s1_start_day tomorrow_s1_window_days tomorrow_s1_window_limit
+    tomorrow_resumption_start_day tomorrow_resumption_day
 """.split()
 LIVE_NUMBERS = set(QUOTA) | set(LATENCY) | set(LATENCY.values()) | set(RADAR_COUNTS) | set("""
+    s1_confirmed_count s1_confirmed_day coverage_count estimated_count input_version theoretical_trigger_price tomorrow_theoretical_trigger_price
+    price_window_days price_window_limit price_days_to_roll_off tomorrow_price_window_days
+    tomorrow_price_window_limit tomorrow_price_days_to_roll_off s1_projected_count s1_window_days s1_window_limit
+    tomorrow_s1_count tomorrow_s1_day tomorrow_s1_window_days tomorrow_s1_window_limit tomorrow_resumption_day
     schema_version subscribed_count frames tracked_stocks up down flat limit_up limit_down total strong_up
     big_drop trigger_count price pre_close open_price change_pts gain_pct amount volume high low b1 a1 lag_ms
     bid_volume ask_volume avg_price bar_vol weibi_pct now_vol_lots total_vol_lots amplitude_pct open_gain_pct turnover_pct vol_ratio
@@ -247,7 +257,7 @@ def _risk_row(row):
     for key in ('downward_rules', 'tomorrow_assumed_reset'):
         result[key] = strings(row.get(key))
     for key in ('scenarios', 'tomorrow_scenarios'):
-        result[key] = pick_rows(row.get(key), SCENARIO_FIELDS)
+        result[key] = pick_rows(row.get(key), (*SCENARIO_FIELDS, 'theoretical_trigger_price'))
     if isinstance(row.get('monitoring'), dict):
         result['monitoring'] = _scalars(row['monitoring'], MONITOR_FIELDS)
     return result
@@ -265,13 +275,18 @@ def _radar_fields(obj):
                 if isinstance(code, str) and re.fullmatch(r'[0-9]{6}\.(?:XSHG|XSHE|SH|SZ)', code)
                 and isinstance(row, dict)}
 
-    result = _scalars(obj, 'schema_version day is_demo updated_at rules_version universe'.split())
+    result = _scalars(obj, 'schema_version day is_demo updated_at rules_version universe coverage_count estimated_count input_version watch_updated_at premarket_estimate'.split())
     result['summary'] = _scalars(obj.get('summary'), RADAR_COUNTS)
     result['notice_status'] = _scalars(obj.get('notice_status'), ('synced_days', 'latest_date', 'states'))
-    marks = 'code name pre_close price tick_time gain_pct estimated stale status'.split()
+    status = obj.get('notice_status')
+    if isinstance(status, dict):
+        for key in ('failed_days', 'missing_days', 'anchor_pending_days'):
+            result['notice_status'][key] = [d for d in strings(status.get(key)) if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', d)]
+    marks = 'code name pre_close price tick_time gain_pct estimated stale status quote_source'.split()
     result['benchmarks'] = keyed('benchmarks', lambda r: _scalars(r, marks))
     result['unavailable'] = keyed('unavailable', lambda r: _scalars(r, ('status', 'tick_time')))
     result['by_code'] = keyed('by_code', _risk_row)
+    result['estimated_watch'] = risks(list_items(obj.get('estimated_watch'))[:80])
     for key in ('today_severe', 'tomorrow_severe', 'hot_deviations'):
         result[key] = risks(obj.get(key))
     multi = obj.get('multi_anomaly')
@@ -283,7 +298,7 @@ def _radar_fields(obj):
 
 
 def public_board(raw):
-    board = pick(raw, 'schema_version day mode is_demo is_cached_baseline cache_label updated_at latest_tick_time tier subscribed_count frames'.split())
+    board = pick(raw, 'schema_version day mode is_demo radar_pending is_cached_baseline cache_label updated_at latest_tick_time tier subscribed_count frames'.split())
     board['is_demo'] = bool(board['is_demo'] or board['mode'] == 'preview')
     board['quota'] = pick(raw.get('quota'), QUOTA)
     board['counts'] = pick(raw.get('counts'), 'tracked_stocks up down flat limit_up limit_down'.split())
@@ -474,28 +489,80 @@ class Dashboard:
                 if board:
                     return board
 
+    def _closing_notices(self, day, status):
+        # Only open the sealed export. Never open a live WAL for an overlay.
+        snapshot = self.data_dir / 'monitor.readonly.sqlite3'
+        if snapshot.is_symlink() or not snapshot.is_file():
+            return None
+        try:
+            with self.connection(sealed_only=True) as db:
+                if not db or not db.execute('SELECT 1 FROM official_notice_days WHERE day=?', (day,)).fetchone():
+                    return None
+                rows = [json.loads(r[0]) for r in db.execute(
+                    'SELECT payload FROM official_notices WHERE day=?', (day,))]
+                status.update(latest_date=day, synced_days=db.execute(
+                    'SELECT count(*) FROM official_notice_days WHERE day<=?', (day,)).fetchone()[0])
+                return rows
+        except (sqlite3.Error, ValueError, OSError):
+            return None
+
     def _refresh_watch(self, board, day):
         radar = board.get('anomaly_radar')
-        if not isinstance(radar, dict) or radar.get('is_demo') or board.get('is_demo'):
+        if (not isinstance(radar, dict) or radar.get('is_demo') or board.get('is_demo')
+                or board.get('mode') == 'preview' or radar.get('day', day) != day):
             return
         watch = self.data_dir / 'anomaly_watch_lists.json'
         try:
             changed = watch.stat().st_mtime_ns if not watch.is_symlink() and watch.is_file() else None
-            if changed == radar.get('watch_mtime_ns'):
+            reload_watch = changed != radar.get('watch_mtime_ns')
+            path = self.data_dir/'anomaly_anchors'/(day+'.json.gz')
+            if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
                 return
-            cached = load_anchors(self.data_dir/'anomaly_anchors'/(day+'.json.gz'), day)
+            quotes = {r['code']: r for r in board.get('stocks', [])}
+            for code, item in radar.get('unavailable', {}).items():
+                quotes.setdefault(code, dict(tick_time=item.get('tick_time')))
+            marks = {c: q for c, q in radar['benchmarks'].items() if not q.get('estimated') or q.get('stale')}
+            updated = radar.get('updated_at') or board.get('updated_at')
+            today = selected_day(None)
+            if (updated and (day == today or (0 < (date.fromisoformat(today)-date.fromisoformat(day)).days <= 14
+                                               and day == self._board_days(None)[0]))):
+                new_quotes, new_marks, updated = supplement_radar(day, updated, quotes, marks, radar)
+                added = new_quotes != quotes or new_marks != marks
+                quotes, marks = new_quotes, new_marks
+            else:
+                added = False
+            status = dict(radar.get('notice_status') or {})
+            closing = self._closing_notices(day, status) if updated and updated[11:16] >= '15:00' else None
+            if not reload_watch and not added and closing is None:
+                return
+            # Keep valid pool-external prices from the producer when only
+            # some public records refreshed. WS always wins.
+            for code, row in radar.get('public_quotes', {}).items():
+                quotes.setdefault(code, row)
+            stat = path.stat()
+            key = (path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            previous, cached = self._anchor_cache
+            if previous != key:
+                cached = load_anchors(path, day)
+                self._anchor_cache = key, cached
             if cached:
                 market, rank, _ = cached
-                quotes = {r['code']: r for r in board.get('stocks', [])}
-                for code, item in radar.get('unavailable', {}).items():
-                    quotes.setdefault(code, dict(tick_time=item.get('tick_time')))
-                marks = {c: q for c, q in radar['benchmarks'].items() if not q.get('estimated') or q.get('stale')}
-                notices = [r for r in radar['recent_severe'] if r.get('rule') != '停牌']
-                fresh = evaluate_anomaly_radar(market, rank, quotes, marks, notices,
+                notices = [r for r in radar.get('recent_severe', []) if r.get('rule') != '停牌']
+                notices.extend(n for n in radar.get('notice_inputs', []) if n.get('rule') == 'A1+' or
+                               (n.get('day') == day and not n.get('rule', '').startswith('S')))
+                if closing is not None:
+                    notices = [r for r in notices if r.get('day') != day] + closing
+                active = market if reload_watch else covered_market(market, quotes, radar)
+                fresh = evaluate_anomaly_radar(active, rank, quotes, marks, notices,
                                                load_anomaly_watchlists(self.data_dir),
-                                               notice_status=radar.get('notice_status'), updated_at=board.get('updated_at'))
+                                               notice_status=status, updated_at=updated,
+                                               premarket=not quotes and bool(updated and updated[11:16] < '09:25'))
+                fresh['estimated_count'] += len(market.stocks)-len(active.stocks)
+                fresh.update(universe=len(market.stocks), watch_mtime_ns=changed,
+                             public_quotes={c: q for c, q in quotes.items() if q.get('quote_source') == '公开行情'
+                                            and c not in fresh['unavailable']})
                 attach_radar(board, fresh)
-        except (ValueError, OSError, KeyError, TypeError):
+        except (DataError, ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError):
             return
 
     def stock_chart(self, code, day, ref):
@@ -562,7 +629,8 @@ class Dashboard:
         def series(symbol):
             info = extra.get(symbol, {})
             overlay = overlays.get(symbol) or (info if info.get('trigger_price') else None)
-            row = info | (overlay or {}) | rows.get(symbol, {})
+            public_row = (radar.get('public_quotes') or {}).get(symbol, {}) if overlay else {}
+            row = info | (overlay or {}) | public_row | rows.get(symbol, {})
             if not row.get('name') or row.get('name') == symbol[:6]:
                 row['name'] = (overlay or {}).get('name') or info.get('name') or row.get('name')
             if row.get('tick_time') and not str(row['tick_time']).startswith(day):
@@ -578,6 +646,15 @@ class Dashboard:
                 if bars:
                     public = True
                     source = '公开参照日K（腾讯）'
+            if not demo and symbol not in BOARD_INDICES and not row.get('stock_estimated'):
+                previous = next((b['close'] for b in reversed(bars) if b['date'] < day), None)
+                adj = history_adjustment(row.get('pre_close'), previous)
+                if adj != 1:
+                    for b in bars:
+                        if b['date'] < day:
+                            for field in ('open', 'high', 'low', 'close'):
+                                if numeric(b.get(field)) is not None:
+                                    b[field] *= adj
             current = normalize_bar([day, *(row.get(k) for k in ('open_price','price','high','low','volume'))])
             if current:
                 if public:
@@ -589,14 +666,17 @@ class Dashboard:
             price = numeric(row.get('price'))
             tick = str(row.get('tick_time') or (board.get('latest_tick_time') if demo else '') or '')[11:16]
             points = pick_rows(row.get('minutes'), ('t','price','avg_price','bar_vol'), 242)
-            label = '米筐实时分时'
+            label = '公开行情实时点' if public_row else '米筐实时分时'
             if demo:
                 label = '演练合成分时'
                 points = demo_minutes(tick, pre, price, row)
             else:
                 third = _fetch_minute(symbol) if online else {}
                 if third.get('points') and third.get('day') == day:
-                    points = [dict(p) for p in third['points']]
+                    merged = {p['t']: pick(p, ('t','price','avg_price','bar_vol')) for p in third['points']}
+                    for p in points:
+                        merged.setdefault(p['t'], {}).update({k:v for k,v in p.items() if v is not None})
+                    points = [merged[t] for t in sorted(merged)]
                     label = '公开参照补全(腾讯)'
                     pre = pre or numeric(third.get('pre_close'))
                 if price and ('09:30' <= tick <= '11:30' or '13:00' <= tick <= '15:00'):
@@ -605,13 +685,14 @@ class Dashboard:
                     elif tick == points[-1]['t']:
                         points[-1]['price'] = price
                     if tick == points[-1]['t'] and label.startswith('公开'):
-                        label = '公开分时 + 米筐实时点'
+                        label = '公开参照补全(腾讯)' if public_row else '公开分时 + 米筐实时点'
             minute = dict(available=bool(points), day=day, source=label if points else '分时暂无数据',
                           pre_close=pre, points=points)
             if not price and points:
                 price = numeric(points[-1]['price'])
             gain = (price/pre-1)*100 if price and pre else row.get('gain_pct')
             return dict(code=symbol, anomaly=_risk_row(overlay), pre_close=pre, name=row.get('name') or BOARD_INDICES.get(symbol),
+                        quote_source='公开行情' if public_row else '演练' if demo else '米筐',
                         minute=minute, kline=kline, price=price, gain_pct=gain,
                         book=pick_rows(row.get('book'), ('b1','bid_volume','a1','ask_volume'), 5),
                         surge=pick_rows(history_by_code.get(symbol), ('t','speed_3s_pct'), 60),
@@ -670,7 +751,10 @@ class Dashboard:
         watch = self.data_dir / 'anomaly_watch_lists.json'
         if not watch.is_symlink() and watch.is_file():
             files.append(watch)
-        signature = []
+        sealed = self.data_dir / 'monitor.readonly.sqlite3'
+        if not sealed.is_symlink() and sealed.is_file():
+            files.append(sealed)
+        signature = [('radar', radar_revision())]
         for path in files:
             try:
                 st = path.stat()
@@ -738,6 +822,7 @@ class Dashboard:
         reports = self.root / self.config.get("reports_dir", "reports")
         self.reports_dir = reports.resolve()
         self._board_cache = (None, {})
+        self._anchor_cache = (None, None)
         self._cached_snapshot = None
         self._golden_root = reports / "golden_windows"
         self.db_path = self.data_dir / "monitor.sqlite3"
@@ -745,13 +830,13 @@ class Dashboard:
         self._service_time = 0
 
     @contextmanager
-    def connection(self):
+    def connection(self, *, sealed_only=False):
         db = None
         try:
             snapshot = safe_file(self.data_dir, "monitor.readonly.sqlite3")
             if snapshot != self.data_dir / "monitor.readonly.sqlite3":
                 snapshot = None
-            db_path = snapshot or safe_file(self.data_dir, self.db_path.name)
+            db_path = snapshot if sealed_only else snapshot or safe_file(self.data_dir, self.db_path.name)
             # A read-only mount cannot initialize WAL shared memory. Wait for
             # the first export there. Only replaced, sealed files are immutable.
             if db_path and (snapshot or not os.statvfs(self.data_dir).f_flag & os.ST_RDONLY):

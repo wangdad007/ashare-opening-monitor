@@ -1,0 +1,14 @@
+{
+  "description": "复制到运行时数据目录的 anomaly_watch_lists.json 后更新名单。证券代码用六位代码加 .SH 或 .SZ，日期用 YYYY-MM-DD。updated_at 是名单的核对日期，source 记录核对来源。key_monitoring 填监管起止日，resumption_stocks 填复牌观察股，recent_suspensions 填近期停牌记录。暂无复牌日时可省略 recent_suspensions 中的 resume_date。",
+  "updated_at": "2026-12-15",
+  "source": "2026-12-15 开盘啦截图及公开日线核对示例",
+  "key_monitoring": [
+    {"code": "603030.SH", "name": "全筑股份", "start_date": "2026-12-04", "end_date": "2026-12-17"}
+  ],
+  "resumption_stocks": [
+    {"code": "603030.SH", "name": "全筑股份", "suspend_date": "2026-12-01", "resume_date": "2026-12-04"}
+  ],
+  "recent_suspensions": [
+    {"code": "603030.SH", "name": "全筑股份", "suspend_date": "2026-12-01", "resume_date": "2026-12-04"}
+  ]
+}

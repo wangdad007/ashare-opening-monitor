@@ -81,8 +81,9 @@ def test_roll_off_tenth_day_and_shorter_binding_window():
     assert r['window_days'] == 10 and r['days_to_roll_off'] == 0
     assert r['tomorrow_window_days'] == 8 and r['tomorrow_start_day'] == DATES[-7]
     assert r['tomorrow_rule'] == 'S2+'
-    assert r['tomorrow_trigger_price'] == pytest.approx(19.9995)
-    assert r['tomorrow_space_pct'] == pytest.approx((19.9995/18.612-1)*100)
+    assert r['tomorrow_theoretical_trigger_price'] == pytest.approx(19.9995)
+    assert r['tomorrow_trigger_price'] == 20
+    assert r['tomorrow_space_pct'] == pytest.approx((20/18.612-1)*100)
     assert r['tomorrow_limit_up_triggers']
 
 
@@ -199,9 +200,11 @@ def test_cached_runner_without_network(tmp_path, db, monkeypatch):
 def test_s3_and_downside_and_streak():
     # Over thirty days, the long window can bind while S2 is far away.
     closes = [round(10*1.038**i, 2) for i in range(30)]
-    radar = evaluate_anomaly_radar(market(closes), RANK, {RQ: quote(30., 29.49)}, {})
+    radar = evaluate_anomaly_radar(market(closes), RANK, {RQ: quote(29.9, 29.49)}, {INDEX: dict(price=1000)})
     assert radar['today_severe'][0]['rule'] == 'S3+'
     assert radar['today_severe'][0]['window_days'] == 30
+    assert radar['tomorrow_severe'][0]['tomorrow_rule'] == 'S3+'
+    assert radar['hot_deviations'][0]['rule'] == radar['hot_deviations'][0]['tomorrow_rule'] == 'S2+'
     radar = evaluate_anomaly_radar(market([10, 9, 8.1]), RANK, {RQ: quote(7.3, 8.1)}, {})
     assert radar['by_code'][RQ]['downward_rules'] == ['A1-']
     assert not radar['today_severe']
@@ -440,7 +443,7 @@ def test_refresh_pins_watchlist_quota_and_cooldown(db, tmp_path, monkeypatch):
     live = gw.GoldenWindowLiveRunner(db, {}, {}, Mock(), Mock(), cache_dir=tmp_path, reports_dir=tmp_path)
     tracker = live.live_board
     tracker.anomaly_context = dict(precomputed=market([10., 10.]), rank=RANK, data_dir=tmp_path)
-    tracker.ingest([], at(DAY, '10:00:00'))
+    tracker.ingest([], at(DAY, '09:05:00'))
     tracker.build_snapshot()
     assert not live.anomaly_pins
     path = tmp_path/'anomaly_watch_lists.json'

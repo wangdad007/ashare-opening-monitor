@@ -2,6 +2,7 @@
 from array import array
 from bisect import bisect_left
 from collections import defaultdict, deque
+from dataclasses import replace
 from datetime import date, time, timedelta
 import json
 import logging
@@ -14,8 +15,9 @@ from threading import Lock, Thread
 from time import monotonic
 
 from .anomaly_radar import (STATUTORY_INDICES, attach_radar, build_preview_anomaly_radar,
-                            evaluate_anomaly_radar, load_anomaly_watchlists, pinned_codes, stale_tick)
-from .common import TZ, at
+                            evaluate_anomaly_radar, load_anomaly_watchlists, pinned_codes, stock_quote_stale)
+from .common import DataError, TZ, at
+from .providers.base import to_standard_code
 from .surge_factors import INDEX_NAMES, QuoteTick
 
 BOARD_INDICES = {**INDEX_NAMES, '000688.XSHG': '科创50'}
@@ -109,6 +111,29 @@ def _positive(value):
     return value if type(value) in (float, int) and value > 0 and math.isfinite(value) else None
 
 
+def history_adjustment(pre_close, previous):
+    """Rebase yesterday's adjusted prices once, never historical volume."""
+    if _positive(previous) and _positive(pre_close) and abs(pre_close-previous) > previous*.002:
+        return pre_close / previous
+    return 1.
+
+
+def covered_market(anchors, quotes, seed):
+    """Reuse the background shortlist, but always include every current quote."""
+    codes = set(quotes)
+    for key in ('estimated_watch', 'hot_deviations', 'today_severe', 'tomorrow_severe'):
+        codes.update(r['code'] for r in seed.get(key, ()))
+    codes.update(seed.get('by_code', {}))
+    codes.update(seed.get('watch_codes', ()))
+    selected = {}
+    for code in codes:
+        if isinstance(code, str) and code.endswith(('.XSHG', '.XSHE')):
+            std = to_standard_code(code)
+            if std in anchors.stocks:
+                selected[std] = anchors.stocks[std]
+    return replace(anchors, stocks=selected)
+
+
 class LiveBoardTracker:
     def __init__(self, db, sanbanzu_all=None, *, day=None, static_meta=None, anomaly_context=None, anomaly_anchors=None):
         self._state_lock = Lock()
@@ -127,6 +152,7 @@ class LiveBoardTracker:
         self.statutory_benchmarks = {}
         self.invalid_references = {}
         self._radar = None
+        self._input_version = 0
         self._radar_due = 0
         self._radar_worker = None
         self.static_meta = static_meta or {}
@@ -147,6 +173,7 @@ class LiveBoardTracker:
                          frames=0, quota=dict.fromkeys(QUOTA))
 
     def retain_channels(self, accepted):
+        self._input_version += 1
         # After reconnect, only confirmed stock channels can supply live rankings.
         for code in self.invalid_references.keys() - accepted:
             del self.invalid_references[code]
@@ -176,6 +203,9 @@ class LiveBoardTracker:
         data = self.static_meta.get(code, {})
         floating, total, avg, prior = (_positive(data.get(k)) for k in
                                       ('float_shares', 'total_shares', 'avg_5d_vol', 'close_5d_ago'))
+        history = data.get('daily_bars')
+        if prior and history and len(history[-1]) >= 3:
+            prior *= history_adjustment(q.pre_close, history[-1][2])
         old = self.latest.get(code, {})
         prev = old.get('volume')
         vol = q.volume
@@ -228,6 +258,7 @@ class LiveBoardTracker:
         elif day != self.day or (self.meta['updated_at'] and self.meta['mode'] != mode):
             with self._state_lock:
                 self._reset(self.db, self.sbz, day)
+        self._input_version += 1
         quota = {k: round(v / 1048576, 2) if v is not None else None
                  for k, v in zip(QUOTA, quota_usage or (None,) * 3)}
         self.meta = dict(mode=mode, is_demo=is_demo or mode == 'preview', updated_at=iso(received_at),
@@ -307,8 +338,9 @@ class LiveBoardTracker:
         return result
 
     def build_snapshot(self):
+        feeds = {c[-4:]: q['tick_time'] for c, q in self.statutory_benchmarks.items()}
         stocks = sorted((r.copy() for c, r in self.latest.items() if c not in BOARD_INDICES
-                         and not stale_tick(r['tick_time'], self.meta['updated_at'])),
+                         and not stock_quote_stale(r, self.meta['updated_at'], feed_time=feeds.get(c[-4:]))),
                         key=lambda r: -r['gain_pct'])
         rankings = dict(gain=stocks[:25], drop=stocks[::-1][:25])
         for key in WINDOWS:
@@ -333,10 +365,11 @@ class LiveBoardTracker:
         ctx = self.anomaly_context or {}
         anchors = ctx.get('precomputed') or self.anomaly_anchors
         if anchors and anchors.day == self.day and not board['is_demo']:
+            run = (self.day, self.meta['mode'], self.generation, self._input_version)
+            args = (run, ctx, anchors, self.latest | self.invalid_references,
+                    self.statutory_benchmarks.copy(), board['updated_at'])
             if (not ctx.get('background') or monotonic() >= self._radar_due) and not (self._radar_worker and self._radar_worker.is_alive()):
                 self._radar_due = monotonic()+1
-                run = (self.day, self.meta['mode'], self.generation)
-                args = (run, ctx, anchors, self.latest | self.invalid_references, self.statutory_benchmarks.copy(), board['updated_at'])
                 if ctx.get('background'):
                     try:
                         self._radar_worker = Thread(target=self._refresh_radar, args=args, daemon=True)
@@ -345,44 +378,66 @@ class LiveBoardTracker:
                         self._radar_worker = None
                 else:
                     self._refresh_radar(*args)
-            radar = self._radar or (ctx.get('initial') if not self._radar_worker or self._radar_worker.is_alive() else None)
-            if radar and radar.get('day') == self.day:
-                # Background snapshots can lag the board. Do not republish a
-                # previous red line while new references are being checked.
-                outdated = any(
-                    code in self.invalid_references or
-                    (q and (q['pre_close'] != row['pre_close'] or q['limit_up'] != row['upper_limit']
-                            or q['limit_down'] != row['lower_limit'] or stale_tick(q['tick_time'], board['updated_at'])))
-                    for code, row in radar['by_code'].items() for q in [self.latest.get(code)])
-                if not outdated and not any(not b['estimated'] and stale_tick(b['tick_time'], board['updated_at'])
-                                            for b in radar['benchmarks'].values()):
-                    attach_radar(board, radar)
+            radar = self._radar
+            if radar and radar.get('input_version') != run[-1]:
+                # A slow worker may finish after the next WS batch. Reprice
+                # covered rows against this batch, including both benchmarks.
+                try:
+                    radar = self._evaluate_radar(*args, shortlist=radar)
+                except (ValueError, TypeError, KeyError, OSError, DataError):
+                    radar = None
+            if radar and radar.get('day') == self.day and run == (self.day, self.meta['mode'], self.generation, self._input_version):
+                attach_radar(board, radar)
+                self.anomaly_pins = pinned_codes(radar)
+            else:
+                board['radar_pending'] = True
         return board
+
+    def _evaluate_radar(self, run, ctx, anchors, quotes, benchmarks, updated, *, shortlist=None):
+        watch = load_anomaly_watchlists(ctx['data_dir']) if ctx.get('data_dir') else ctx.get('watchlists')
+        rank = ctx.get('rank')
+        if rank is None:
+            from .anomaly import build_calendar_rank
+            last = date.fromisoformat(anchors.day)
+            rank = build_calendar_rank(start_day=(last-timedelta(days=60)).isoformat(), end_day=anchors.day)
+        seed = ctx.get('initial') or shortlist or self._radar
+        if ctx.get('public_fallback') and seed:
+            from .ref_quotes import supplement_radar
+            quotes, benchmarks, updated = supplement_radar(anchors.day, updated, quotes, benchmarks, seed)
+        universe = len(anchors.stocks)
+        if shortlist and quotes:
+            anchors = covered_market(anchors, quotes, shortlist)
+        radar = evaluate_anomaly_radar(
+            anchors, rank, quotes, benchmarks, ctx.get('official_notices'), watch,
+            notice_status=ctx.get('notice_status'), updated_at=updated,
+            premarket=not quotes and bool(updated and updated[11:16] < '09:25'))
+        # Keep only the inputs needed for read-only recomputation of S1.
+        recent = set(list(rank)[max(0, rank[anchors.day]-9):rank[anchors.day]+1])
+        radar['notice_inputs'] = [{k: n.get(k) for k in ('code', 'day', 'rule', 'start')}
+                                  for n in ctx.get('official_notices') or () if isinstance(n, dict)
+                                  and n.get('day') in recent and (n.get('rule') == 'A1+' or n.get('day') == anchors.day)]
+        radar['estimated_count'] += universe - len(anchors.stocks)
+        radar.update(input_version=run[-1], universe=universe,
+                     public_quotes={c: q for c, q in quotes.items() if q.get('quote_source') == '公开行情'
+                                    and c not in radar['unavailable']})
+        if ctx.get('data_dir'):
+            path = Path(ctx['data_dir'])/'anomaly_watch_lists.json'
+            if path.is_file() and not path.is_symlink():
+                radar['watch_mtime_ns'] = path.stat().st_mtime_ns
+        return radar
 
     def _refresh_radar(self, run, ctx, anchors, quotes, benchmarks, updated):
         try:
-            watch = load_anomaly_watchlists(ctx['data_dir']) if ctx.get('data_dir') else ctx.get('watchlists')
-            rank = ctx.get('rank')
-            if rank is None:
-                from .anomaly import build_calendar_rank
-                last = date.fromisoformat(anchors.day)
-                rank = build_calendar_rank(start_day=(last-timedelta(days=60)).isoformat(), end_day=anchors.day)
-            radar = evaluate_anomaly_radar(
-                anchors, rank, quotes, benchmarks, ctx.get('official_notices'), watch,
-                notice_status=ctx.get('notice_status'), updated_at=updated)
-            if ctx.get('data_dir'):
-                path = Path(ctx['data_dir'])/'anomaly_watch_lists.json'
-                if path.is_file() and not path.is_symlink():
-                    radar['watch_mtime_ns'] = path.stat().st_mtime_ns
+            radar = self._evaluate_radar(run, ctx, anchors, quotes, benchmarks, updated)
             pins = pinned_codes(radar)
         except Exception as exc:
             radar = None
             logging.getLogger(__name__).warning('异动雷达暂不可用（%s）', type(exc).__name__)
         with self._state_lock:
-            if run != (self.day, self.meta['mode'], self.generation):
+            if run[:3] != (self.day, self.meta['mode'], self.generation):
                 return
             self._radar = radar
-            if radar is not None:
+            if radar is not None and run[-1] == self._input_version:
                 self.anomaly_pins = pins
 
     def write_snapshot(self, reports_dir, day):

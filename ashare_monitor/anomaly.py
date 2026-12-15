@@ -510,6 +510,11 @@ def _reverse_fields(bound, anchor, window, index, threshold, scenario=None):
     return p, float(safe)
 
 
+def _first_trigger_tick(safe, cutoff):
+    """First tradable tick beyond the safe price, on either side."""
+    return float(Decimal(str(safe)) + (TICK if cutoff > 0 else -TICK))
+
+
 def _price_alert(rule, scan, a, price, index, windows, threshold, scenarios, warning_pct, push, day, prior=()):
     boundary, binding, hit = scan
     if binding is None:
@@ -524,7 +529,8 @@ def _price_alert(rule, scan, a, price, index, windows, threshold, scenarios, war
         return None
     w = hit or binding
     deviation = (w.f_hist * price / a.pre_close - index / w.i_prev) * 100
-    trigger, safe = _reverse_fields(boundary, a, binding, index, threshold)
+    theoretical, safe = _reverse_fields(boundary, a, binding, index, threshold)
+    trigger = _first_trigger_tick(safe, threshold)
     up = positive and a.upper_limit > safe
     down = not positive and a.lower_limit < safe
     if hit is None and not (up or down or near):
@@ -534,7 +540,8 @@ def _price_alert(rule, scan, a, price, index, windows, threshold, scenarios, war
         mark = windows[0].i_prev * (1 + s / 100)
         bound, w_scenario = _scenario_bound(windows, mark, threshold)
         target, suppress = _reverse_fields(bound, a, w_scenario, windows[0].i_prev, threshold, s)
-        sensitivities.append(dict(index_change_pct=s, trigger_price=target, safe_price=suppress,
+        sensitivities.append(dict(index_change_pct=s, theoretical_trigger_price=target,
+                                  trigger_price=_first_trigger_tick(suppress, threshold), safe_price=suppress,
                                   limit_up_triggers=positive and a.upper_limit > suppress,
                                   limit_down_triggers=not positive and a.lower_limit < suppress))
     return dict(rule=rule, triggered=hit is not None, alert_status=('已触发' if hit else
@@ -543,8 +550,10 @@ def _price_alert(rule, scan, a, price, index, windows, threshold, scenarios, war
         window_length=w.valid_days_in_window, deviation_pct=deviation, threshold=threshold,
         near_boundary=abs(abs(deviation) - abs(threshold)) <= .005 + EPS,
         benchmark_window_pct=(index / w.i_prev - 1) * 100,
-        trigger_price=trigger, safe_price=safe, max_safe_gain_pct=(safe / a.pre_close - 1) * 100,
-        distance_to_trigger_pct=distance, limit_up_triggers=up, limit_down_triggers=down, scenarios=sensitivities,
+        theoretical_trigger_price=theoretical, trigger_price=trigger, safe_price=safe,
+        trigger_gain_pct=(trigger/a.pre_close-1)*100, today_space_pct=(trigger-price)/a.pre_close*100,
+        max_safe_gain_pct=(safe / a.pre_close - 1) * 100,
+        distance_to_trigger_pct=(trigger/price-1)*100, limit_up_triggers=up, limit_down_triggers=down, scenarios=sensitivities,
         **(dict(s1_count=len(prior) + bool(hit), count_threshold=4, a1_start=w.start_day, a1_days=[d for d, _ in prior] + ([day] if hit else [])) if prior else {}))
 
 

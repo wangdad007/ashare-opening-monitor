@@ -342,7 +342,40 @@ const radarTitles=['今明严重异动','多次异动(第X日)','热门偏离榜
 const pill=(text,tone='amber')=>text?'<span class="riskPill '+esc(tone)+'">'+esc(text)+'</span>':'';
 const pair=(a,b)=>a+'<small>'+b+'</small>';
 const amountPct=(v,p,n=2)=>pair(num(v,n),pct(p));
-const trigNum=r=>Number.isFinite(r?.trigger_price)&&Number.isFinite(r?.safe_price)&&num(r.trigger_price)===num(r.safe_price)?num(r.trigger_price,3):num(r?.trigger_price);
+const trigNum=r=>num(r?.trigger_price);
+const priceStart=r=>r.price_start_day??r.a1_start_day??r.start_day;
+const priceDays=r=>r.price_window_days??r.a1_window_days??r.window_days;
+const priceLimit=r=>r.price_window_limit??(r.a1_start_day?3:r.window_limit);
+const progress=(days,limit)=>Number.isFinite(days)&&Number.isFinite(limit)?'第'+days+'/'+limit+'日':'';
+const datePart=day=>day?.slice(5);
+const countWindow=r=>[datePart(r.s1_start_day)&&datePart(r.s1_start_day)+'起',progress(r.s1_window_days??r.s1_day,r.s1_window_limit??10)].filter(Boolean).join(' · ');
+const priceWindow=r=>priceStart(r)===''?'起算待核验':
+  [datePart(priceStart(r))&&datePart(priceStart(r))+'起',progress(priceDays(r),priceLimit(r))].filter(Boolean).join(' · ');
+const slideText=days=>days===0?' · 次日滑出':Number.isFinite(days)?' · 剩 '+days+' 日滑出':'';
+const estimatedRisk=r=>r.estimated||r.stock_estimated||r.benchmark_estimated;
+const reachability=r=>Number.isFinite(r.trigger_price)&&Number.isFinite(r.upper_limit)&&r.trigger_price>r.upper_limit
+  ? '超涨停 / '+(r.forecast?'次日不可达':'今日不可达'):'';
+const quoteSource=r=>r.quote_source||(r.stock_estimated?'个股昨收估算':'');
+const streaks=r=>[r.yesterday_streak_label,r.streak_label].filter(Boolean).join(' · ');
+// Saved snapshots from before the tick-price change still have the exact safe tick.
+function tradableRisk(r){
+  if(!r)return r;
+  const firstTick=(safe,rule)=>(Math.round(safe*100)+(rule?.endsWith('-')?-1:1))/100;
+  if(!Number.isFinite(r.theoretical_trigger_price)&&Number.isFinite(r.safe_price)&&Number.isFinite(r.trigger_price)){
+    const trigger_price=firstTick(r.safe_price,r.rule);
+    r={...r,trigger_price,theoretical_trigger_price:r.trigger_price,
+      trigger_gain_pct:r.pre_close>0?(trigger_price/r.pre_close-1)*100:r.trigger_gain_pct,
+      today_space_pct:r.price>0&&r.pre_close>0?(trigger_price-r.price)/r.pre_close*100:r.today_space_pct,
+      distance_to_trigger_pct:r.price>0?(trigger_price/r.price-1)*100:r.distance_to_trigger_pct};
+  }
+  if(!Number.isFinite(r.tomorrow_theoretical_trigger_price)&&Number.isFinite(r.tomorrow_safe_price)&&Number.isFinite(r.tomorrow_trigger_price)){
+    const tomorrow_trigger_price=firstTick(r.tomorrow_safe_price,r.tomorrow_rule);
+    const gain=r.tomorrow_pre_close>0?(tomorrow_trigger_price/r.tomorrow_pre_close-1)*100:r.tomorrow_trigger_gain_pct;
+    r={...r,tomorrow_trigger_price,tomorrow_theoretical_trigger_price:r.tomorrow_trigger_price,
+      tomorrow_trigger_gain_pct:gain,tomorrow_space_pct:gain??r.tomorrow_space_pct};
+  }
+  return r;
+}
 function syncLines(){
   document.querySelectorAll('.redline').forEach(el=>{el.checked=lines});
 }
@@ -357,7 +390,7 @@ const windowCell=r=>pair(pct(r.deviation_pct),esc(ruleText(r.rule_label)));
 const commonCols=[
   ['★/序号','star',(r,i)=>star(r)+(i+1)],
   ['代码','bare_code',r=>esc(r.bare_code||r.code?.slice?.(0,6))],
-  ['名称','name',r=>pair(esc(r.name),pill(r.window_day_label)+(r.estimated?' 估算':''))]
+  ['名称','name',r=>pair(esc(r.name),pill(progress(priceDays(r),priceLimit(r))||r.window_day_label)+'<span class="sourceLine">'+esc(quoteSource(r)||(estimatedRisk(r)?'估算':''))+'</span>')]
 ];
 const sector=['板块','sector',r=>esc(r.sector||'--')];
 let pickedTier='',pickedRecord='';
@@ -382,10 +415,10 @@ const multiCols=[
   ['预计下次异动价','trigger_price',r=>pair(trigNum(r),pct(r.trigger_gain_pct))],
   ['安全压制价','safe_price',r=>num(r.safe_price)],
   ['现价 / 涨幅','price',r=>amountPct(r.price,r.gain_pct)],
-  ['起算 / 进度','start_day',r=>pair(esc(r.start_day?.slice(5)),esc(r.window_days)+'/'+esc(r.window_limit))],sector
+  ['起算 / 进度','price_start_day',r=>pair('计价 '+esc(priceWindow(r)),r.s1_count?'计次 '+esc(countWindow(r)):'')],sector
 ];
 const hotCols=[
-  ['涨幅%','gain_pct',r=>pair(change(r.gain_pct),esc(r.streak_label||''))],
+  ['涨幅%','gain_pct',r=>pair(change(r.gain_pct),esc(streaks(r)))],
   ['涨幅偏离值','deviation_pct',windowCell],
   ['当日空间','today_space_pct',r=>pair(pct(r.today_space_pct),esc(ruleText(r.rule_label)))],
   ['次日空间','tomorrow_space_pct',r=>pair(pct(r.tomorrow_space_pct),esc(r.tomorrow_rule_label))],
@@ -399,25 +432,36 @@ const recentCols=[
   ['剩余 / 偏离','remaining_days',r=>r.status?'剩 '+esc(r.remaining_days??'--')+' 日':pct(r.pct)]
 ];
 function tomorrowRisk(r){
+  r=tradableRisk(r);
   if(!Number.isFinite(r.tomorrow_trigger_price))return r;
   const days=r.tomorrow_window_days;
   const limit=r.tomorrow_window_limit??(r.tomorrow_rule==='S3+'?30:10);
+  const composite=['S1+','resumption_10d'].includes(r.tomorrow_rule);
   return {...r,forecast:true,rule:r.tomorrow_rule,rule_label:'明日推演 · '+(r.tomorrow_rule_label||r.tomorrow_rule),
     trigger_price:r.tomorrow_trigger_price,trigger_gain_pct:r.tomorrow_trigger_gain_pct,
-    safe_price:r.tomorrow_safe_price,safe_gain_pct:r.tomorrow_safe_gain_pct,
+    theoretical_trigger_price:r.tomorrow_theoretical_trigger_price,
+    safe_price:r.tomorrow_safe_price,safe_gain_pct:r.tomorrow_safe_gain_pct,upper_limit:r.tomorrow_upper_limit,
     start_day:r.tomorrow_start_day,end_day:r.tomorrow_day||r.end_day,
     window_limit:limit,window_days:days,window_day_label:'第'+days+'日',days_to_roll_off:Math.max(0,limit-days),
+    price_start_day:r.tomorrow_price_start_day??(composite?'':undefined),price_window_days:r.tomorrow_price_window_days,
+    price_window_limit:r.tomorrow_price_window_limit,a1_start_day:null,a1_window_days:null,
+    s1_count:r.tomorrow_s1_count,s1_day:r.tomorrow_s1_day,s1_projected_count:null,
+    s1_confirmed_count:null,s1_start_day:r.tomorrow_s1_start_day,
+    s1_window_days:r.tomorrow_s1_window_days,s1_window_limit:r.tomorrow_s1_window_limit,
     today_space_pct:null,deviation_pct:r.tomorrow_deviation_pct,scenarios:r.tomorrow_scenarios};
 }
 function radarCard(r){
-  const progress=r.window_days!=null?'第'+esc(r.window_days)+'/'+esc(r.window_limit)+'日':esc(r.window_day_label||'');
-  const quote=item(r.code)||r;
+  const priceProgress=progress(priceDays(r),priceLimit(r))||r.window_day_label||'';
+  const quote=r.price==null?item(r.code)||r:r;
+  const meta=[radarTab===2&&streaks(r),quoteSource(r),r.benchmark_estimated?'基准昨收估算':'',
+    r.benchmark_stale?'基准陈旧':'',reachability(r)].filter(Boolean).map(esc).join(' · ');
   return `<td><div class="cardHead">${star(r)}<strong>${esc(r.name)}</strong> ${esc(r.code.slice(0,6))}
-    <b class="${color(quote.gain_pct??r.gain_pct)}">${num(quote.price??r.price)}　${change(quote.gain_pct??r.gain_pct)}</b></div>
-    <div class="tiers">${r.risks?.length&&r.tier?tierCell(r):''} ${esc(ruleText(r.rule_label)||r.rule||r.status||'')} ${progress}</div>
+    <span class="quote ${color(quote.gain_pct)}">${num(quote.price)}　${change(quote.gain_pct)}</span></div>
+    <div class="tiers">${r.risks?.length&&r.tier?tierCell(r):''} ${esc(ruleText(r.rule_label)||r.rule||r.status||'')} ${esc(priceProgress)}</div>
+    ${radarTab===1&&r.s1_count?`<div class="radarCardMeta">计次 ${esc(countWindow(r))} · 计价 ${esc(priceWindow(r))}</div>`:''}
     <div class="cardStats">${radarTab===3?recentCols.map(([label,,format])=>`<span>${label}<b>${format(r)}</b></span>`).join(''):
       [['触发价',trigNum(r)],['安全压制价',num(r.safe_price)],['今日空间',pct(r.today_space_pct)],['明日空间',pct(r.tomorrow_space_pct)]].map(([label,v])=>`<span>${label}<b>${v}</b></span>`).join('')}</div>
-    ${r.estimated||r.benchmark_estimated?'昨收估算 ':''}${r.benchmark_stale?'基准陈旧 ':''}${r.forecast?'明日推演 ':''}
+    ${meta?`<div class="radarCardMeta">${meta}</div>`:''}
     ${radarTab===2?'偏离 '+pct(r.deviation_pct):''}</td>`;
 }
 function radarTable(query){
@@ -425,12 +469,28 @@ function radarTable(query){
   tabs('radarTabs',radarTitles,radarTab,i=>{radarTab=i;radarSort=-1;filterList();reveal('radarTabs')});
   $('marks').innerHTML=Object.values(a.benchmarks||{}).map(b=>esc(b.name?.slice?.(0,3))+' '+esc(b.code?.slice?.(0,6))+' '+(b.stale?'陈旧待更新 '+hms(b.tick_time):b.estimated?'昨收':change(b.gain_pct))).join(' · ');
   $('rules').textContent=(a.is_demo?'演练 · ':'')+'规则 '+(a.rules_version||'--');
+  const coverage=countOf(a.coverage_count),universe=countOf(a.universe),estimates=countOf(a.estimated_count)??a.estimated_watch?.length;
+  const failed=[...new Set([...(a.notice_status?.missing_days||[]),...(a.notice_status?.failed_days||[])])].sort();
+  const pending=a.notice_status?.anchor_pending_days||[];
+  const status=[a.is_demo?'演练行情':a.premarket_estimate?'盘前昨收估算':
+    coverage!=null&&universe!=null?`实盘覆盖 ${coverage}/${universe}`:board.radar_pending?'雷达正在准备':'等待雷达行情'];
+  if(estimates&&!a.premarket_estimate)status.push(`估算 ${estimates} 只 · 单列 ${a.estimated_watch?.length||0} 只`);
+  const publicMarks=Object.values(a.benchmarks||{}).filter(b=>b.quote_source==='公开行情');
+  if(publicMarks.length)status.push('公开基准 '+publicMarks.map(b=>b.code.slice(0,6)).join('/'));
+  if(failed.length)status.push('公告缺口 '+failed.slice(0,3).join('、')+(failed.length>3?` 等 ${failed.length} 日`:''));
+  if(pending.length)status.push('锚点待重建 '+pending.slice(0,3).join('、')+(pending.length>3?` 等 ${pending.length} 日`:''));
+  if(radarTab===3)status.push(a.watch_updated_at?'监控名单更新 '+a.watch_updated_at:'监控名单未标注更新日期',
+    Number.isFinite(a.notice_status?.synced_days)?'公告已核验 '+a.notice_status.synced_days+' 日':'');
+  $('radarStatus').textContent=status.filter(Boolean).join(' · ');
+  $('radarStatus').title=[failed.length?'公告缺口 '+failed.join('、'):'',pending.length?'锚点待重建 '+pending.join('、'):''].filter(Boolean).join(' · ');
   const cols=commonCols.concat([severeCols,multiCols,hotCols,recentCols][radarTab]);
   const map=new Map();
   let source=0;
   const add=(rows,tier)=>{
     source++;
-    for(const r of rows||[]){
+    for(const raw of rows||[]){
+      if(estimatedRisk(raw)&&!a.premarket_estimate&&!a.is_demo)continue;
+      const r=tradableRisk(raw);
       const risks=map.get(r.code)||[];
       risks.push({...r,tier:tier(r),tierKey:radarTab+'/'+source});
       map.set(r.code,risks);
@@ -443,12 +503,13 @@ function radarTable(query){
     add(multi.resumption_10d,()=>'复牌10日');
     add(multi.s1_multi,r=>'10日'+r.s1_count+'次');
     add(multi.near_s2,r=>'10日偏离'+(Number.isFinite(r.deviation_pct)?Math.round(r.deviation_pct)+'%':'线'));
-  }else if(radarTab===2)add(a.hot_deviations,()=>'');
+  }else if(radarTab===2)add((a.hot_deviations||[]).filter(r=>r.rule==='S2+'&&(!estimatedRisk(r)||a.premarket_estimate||a.is_demo)),()=>'');
   const grouped=Array.from(map.values(),risks=>{
     const activeRisk=risks.find(v=>v.code===picked&&v.tierKey===pickedTier)||risks[0];
     return {...activeRisk,risks,activeRisk};
   });
   const sections=radarTab===3?[['重点监控期证券',a.key_monitoring||[]],['近期严重异动 / 停牌',a.recent_severe||[]]]:[['',grouped]];
+  if(radarTab===2&&!a.premarket_estimate&&a.estimated_watch?.length)sections.push(['未获实盘价 / 昨收估算',a.estimated_watch.map(tradableRisk)]);
   visible=[];
   let body='';
   for(const [title,list] of sections){
@@ -484,16 +545,26 @@ function showRisk(a){
   $('risk').hidden=!a;
   $('lineSwitch').hidden=!Number.isFinite(a?.trigger_price);
   if(!a)return;
-  const info=[pill(ruleText(a.rule_label),a.badge_tone),pill('第'+(a.window_days??'—')+'/'+(a.window_limit??'—')+'日'),
-    '起算 '+esc(a.start_day?.slice(5))+' · 剩 '+esc(a.days_to_roll_off)+' 日滑出',
-    (a.forecast?'推演偏离 ':'当前偏离 ')+pct(a.deviation_pct),(a.forecast?'推演触发价 ':a.estimated||a.benchmark_estimated?'估算触发价 ':'实时触发价 ')+trigNum(a)+' ('+pct(a.trigger_gain_pct)+')',
+  const slide=slideText(Number.isFinite(priceLimit(a)-priceDays(a))?Math.max(0,priceLimit(a)-priceDays(a)):a.days_to_roll_off);
+  const title=(a.forecast?'推演':estimatedRisk(a)?'估算':board.is_demo?'演练':data?.day&&data.day!==today()?'复盘':'实时')+'触发价 ';
+  const info=[pill(ruleText(a.rule_label),a.badge_tone),'计价 '+esc(priceWindow(a)+slide),
+    (a.forecast?'推演偏离 ':'当前偏离 ')+pct(a.deviation_pct),title+trigNum(a)+' ('+pct(a.trigger_gain_pct)+')',
     '<b class="up">安全压制价 '+num(a.safe_price)+' ('+pct(a.safe_gain_pct)+')</b>',
-    '当日空间 '+pct(a.today_space_pct),'次日空间 '+pct(a.tomorrow_space_pct)+' ('+num(a.tomorrow_trigger_price)+')'];
-  if(a.s1_count!=null)info.push('S1 进度 '+esc(a.s1_count)+'/4 (第'+esc(a.s1_day)+'日)');
+    '次日空间 '+pct(a.tomorrow_space_pct)+' ('+num(a.tomorrow_trigger_price)+')'];
+  if(!a.forecast)info.push('当日空间 '+pct(a.today_space_pct));
+  if(reachability(a))info.push(pill(reachability(a)));
+  if(a.s1_count!=null){
+    const counts=a.forecast?['次日预计 '+a.s1_count+'/4']:
+      ['截至昨日 '+a.s1_count+'/4',a.s1_confirmed_count!=null?'已公告 '+a.s1_confirmed_count+'/4':'',
+        a.s1_projected_count!=null?'含今日推演 '+a.s1_projected_count+'/4':''];
+    const s1Slide=a.s1_window_days===a.s1_window_limit&&Number.isFinite(a.s1_window_days)?slideText(0):'';
+    info.push('S1 计次 '+esc([countWindow(a)+s1Slide,...counts].filter(Boolean).join(' · ')));
+  }
   if(a.tomorrow_assumed_reset?.length)info.push('次日按 '+esc(a.tomorrow_assumed_reset.join(' / '))+' 重算，'+esc(a.tomorrow_scenario));
   if(a.benchmark_stale)info.push(pill('基准陈旧，待更新'));
-  if(a.estimated||a.benchmark_estimated)info.push(pill(((a.stock_estimated??a.estimated)?'个股':'')+(a.benchmark_estimated?'基准':'')+'按昨收估算'));
-  if(a.is_resumption_10d)info.push(pill('复牌第'+a.resumption_day+'日'));
+  if(quoteSource(a))info.push(pill(quoteSource(a)));
+  if(a.benchmark_estimated)info.push(pill('基准按昨收估算'));
+  if(a.forecast?a.rule==='resumption_10d':a.is_resumption_10d)info.push(pill('复牌第'+(a.forecast?a.window_days:a.resumption_day)+'日'));
   if(a.monitoring)info.push(pill('监管中','monitor'));
   if(a.downward_rules?.length)info.push('下行 '+esc(a.downward_rules.join(' / ')));
   const row=visible.find(isPicked);
@@ -597,7 +668,7 @@ document.addEventListener('keydown',e=>{
   grid.scrollTop+=Math.min(0,dy-32)+Math.max(0,dy+tr.offsetHeight-grid.clientHeight);
 });
 function selectedRisk(){
-  if(group!==7)return board.anomaly_radar?.by_code?.[picked];
+  if(group!==7)return tradableRisk(board.anomaly_radar?.by_code?.[picked]);
   const row=visible.find(isPicked);
   // Historical notices and monitoring intervals have no live trigger line.
   return Number.isFinite(row?.trigger_price)?row:undefined;
@@ -623,7 +694,7 @@ function detail(requestRef){
   $('ticker').innerHTML=r?`<div><strong>${esc(r.name)} <small>${esc(r.bare_code)}</small></strong>${tags(r)}
     <button data-code="${esc(picked)}">${pins.has(picked)?'★ 自选':'+自选'}</button></div>
     <div class="${color(r.gain_pct)}"><b class="last">${num(r.price)}${r.gain_pct>0?'↑':r.gain_pct<0?'↓':''}</b><b class="move">${signed(r.change_pts)}　${pct(r.gain_pct)}</b></div>
-    <div class="meta"><span class="labels">${esc([r.sector,r.role||r.identity].filter(Boolean).join(' · '))}</span><span>${board.is_demo?'演练':'米筐'} ${hms(r.tick_time)} · 延迟 ${latency(r.lag_ms)}</span></div>
+    <div class="meta"><span class="labels">${esc([r.sector,r.role||r.identity].filter(Boolean).join(' · '))}</span><span>${esc(quoteSource(r)||(board.is_demo?'演练':r.tick_time?'米筐':'行情待更新'))} ${hms(r.tick_time)} · 延迟 ${latency(r.lag_ms)}</span></div>
     <div class="missing">主力净量/净流入(L2) 与 市盈TTM 未接入，不造假数</div>`:empty('请选择行情');
   const risk=selectedRisk();
   showRisk(risk);
@@ -654,6 +725,7 @@ function detail(requestRef){
     return res.json();
   }).then(result=>{
     if(key!==loadKey||controller!==loading)return;
+    if(!result?.minute||!result?.kline)throw Error();
     if(loaded){
       retainPublicHistory(result,loaded);
       retainPublicHistory(result.related_index,loaded.related_index);
@@ -666,18 +738,32 @@ function detail(requestRef){
 // 首次选中时补全一次。后续刷新只用米筐覆盖相同时刻，保留公开历史的来源。
 function retainPublicHistory(next,prev){
   if(!next||!prev||next.code!==prev.code)return;
-  if(prev.minute.source.startsWith('公开')&&!next.minute.source.startsWith('公开')){
-    const points=new Map(prev.minute.points.map(p=>[p.t,p]));
-    for(const p of next.minute.points)points.set(p.t,p);
-    next.minute.source=next.minute.points.length?'公开分时 + 米筐实时点':prev.minute.source;
-    next.minute.points=[...points.values()].sort((a,b)=>a.t.localeCompare(b.t));
+  const previousPoints=new Map(prev.minute.points.map(p=>[p.t,p]));
+  const keepHistory=prev.minute.source.startsWith('公开');
+  const points=keepHistory?new Map(previousPoints):new Map();
+  for(const p of next.minute.points){
+    const old=previousPoints.get(p.t);
+    points.set(p.t,{...p,
+      price:Number.isFinite(p.price)&&p.price>0?p.price:old?.price,
+      avg_price:p.avg_price??old?.avg_price??null,
+      bar_vol:p.bar_vol??old?.bar_vol??null});
+  }
+  if(keepHistory){
+    if(!next.minute.source.startsWith('公开'))next.minute.source=next.minute.points.length
+      ? '公开分时 + '+(next.quote_source||'米筐')+'实时点':prev.minute.source;
     next.minute.pre_close??=prev.minute.pre_close;
   }
+  next.minute.points=[...points.values()].sort((a,b)=>a.t.localeCompare(b.t));
   if(prev.kline.source.startsWith('公开')&&next.kline.bars.length<=Number(!!next.kline.live_overlay)){
-    const bars=prev.kline.bars.filter(b=>b.date!==data.day);
+    let bars=prev.kline.bars.filter(b=>b.date<data.day);
     if(next.kline.live_overlay){
       const current=next.kline.bars.at(-1);
-      next.kline={...prev.kline,live_overlay:true,bars:[...bars,{...current,volume:current.volume/100}]};
+      const adjustment=next.pre_close/bars.at(-1)?.close;
+      if(Number.isFinite(adjustment)&&adjustment>0&&Math.abs(adjustment-1)>.002){
+        bars=bars.map(b=>({...b,open:b.open*adjustment,close:b.close*adjustment,high:b.high*adjustment,low:b.low*adjustment}));
+      }
+      const volume=next.kline.volume_unit==='手'?current.volume:current.volume/100;
+      next.kline={...prev.kline,live_overlay:true,bars:[...bars,{...current,volume}]};
     }else next.kline=prev.kline;
   }
 }
@@ -824,11 +910,12 @@ function plot(id,series,mode,message){
   const poly=(pts,c)=>`<polyline points="${pts}" fill="none" stroke="var(--${c})" stroke-width="1.35" stroke-linejoin="round"/>`;
   let svg='';
   if(a&&!line){
-    const active=points.map((b,i)=>b.date>=a.start_day&&b.date<=a.end_day?i:-1).filter(i=>i>=0);
+    const startDay=priceStart(a);
+    const active=points.map((b,i)=>startDay&&b.date>=startDay&&b.date<=a.end_day?i:-1).filter(i=>i>=0);
     if(active.length){
       const bar=width/points.length;
       svg+='<rect x="'+(x[active[0]]-bar/2)+'" y="'+top+'" width="'+(bar*active.length)+'" height="'+(floor-top)+'" fill="var(--up)" opacity=".08"/>';
-      svg+=caption(right,13,a.window_limit+'日窗 · '+a.window_day_label+' ('+a.start_day.slice(5)+'起)','end','warn');
+      svg+=caption(right,13,priceLimit(a)+'日窗 · '+progress(priceDays(a),priceLimit(a))+' ('+datePart(startDay)+'起)','end','warn');
     }
   }
   for(let i=0;i<5;i++){
@@ -850,7 +937,7 @@ function plot(id,series,mode,message){
     const up=line?p.price>=(all[start+i-1]?.price??base):p.close>=p.open;
     const c=up?'up':'down',cx=x[i],a=cx-body/2;
     const height=Math.max(0,floor-end-3)*(volume(p)/maxVol);
-    if(!speed)svg+=`<rect x="${a}" y="${floor-height}" width="${body}" height="${height}" fill="var(--${c})" opacity=".76"/>`;
+    if(!speed&&(!line||Number.isFinite(p.bar_vol)))svg+=`<rect x="${a}" y="${floor-height}" width="${body}" height="${height}" fill="var(--${c})" opacity=".76"/>`;
     if(!line){
       svg+=path(`M${cx} ${y(p.high)}V${y(p.low)}`,c);
       svg+=`<rect x="${a}" y="${y(Math.max(p.open,p.close))}" width="${body}" height="${Math.max(1,Math.abs(y(p.open)-y(p.close)))}" stroke="var(--${c})" fill="var(--${up?'paper':c})"/>`;
@@ -869,7 +956,7 @@ function plot(id,series,mode,message){
     });
   }
   if(show){
-    const yy=y(price), tag=(a.forecast?'明日推演 ':'异动 ')+num(price)+' ('+pct(a.trigger_gain_pct)+')'+(line?' · 压制 '+num(a.safe_price):'');
+    const yy=y(price), tag=(a.forecast?'明日推演 ':estimatedRisk(a)?'估算异动 ':'异动 ')+num(price)+' ('+pct(a.trigger_gain_pct)+')';
     const pos=yy<top+19?yy+13:yy-5;
     svg+='<path d="M'+left+' '+yy+'H'+right+'" stroke="var(--up)" stroke-dasharray="4 3" stroke-width="1.3"/>';
     svg+='<rect x="'+(left+2)+'" y="'+(pos-11)+'" width="'+Math.min(width-3,line?198:130)+'" height="15" rx="4" fill="var(--paper)" opacity=".93"/>';
@@ -884,7 +971,7 @@ function plot(id,series,mode,message){
     const p=points[i],prev=line?base:all[start+i-1]?.close;
     const gain=prev?pct(((line?p.price:p.close)/prev-1)*100):'--';
     el.querySelector('.cross').setAttribute('d',`M${x[i]} ${top}V${floor}M${left} ${py}H${right}`);
-    el.querySelector('output').textContent=speed?`${p.t}　3 秒涨速 ${pct(p.price)}`:line?`${p.t}  价 ${num(p.price)}  均 ${num(p.avg_price)}  ${gain}  量 ${compact(p.bar_vol)}手`:
+    el.querySelector('output').textContent=speed?`${p.t}　3 秒涨速 ${pct(p.price)}`:line?`${p.t}  价 ${num(p.price)}  均 ${num(p.avg_price)}  ${gain}  量 ${Number.isFinite(p.bar_vol)?compact(p.bar_vol)+'手':'--'}`:
       `${p.date} 开${num(p.open)} 高${num(p.high)} 低${num(p.low)} 收${num(p.close)} ${gain} 量${compact(p.volume)}${series.kline.volume_unit}`;
   };
 }
@@ -902,7 +989,7 @@ function draw(message){
   $('related').title=rel?num(rel.price)+' '+pct(rel.gain_pct):'';
   $('relSource').textContent=rel?(relMode?source(rel.kline):minuteSource(rel)):status;
   if(loaded){
-    if(group===7||board.anomaly_radar)loaded.anomaly=selectedRisk();
+    loaded.anomaly=selectedRisk();
     showRisk(loaded.anomaly);
   }
   const stock=item(picked)||(barCodes.includes(picked)?{name:BOARD_NAMES[picked]}:null);

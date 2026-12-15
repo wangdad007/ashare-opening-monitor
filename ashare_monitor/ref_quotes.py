@@ -14,6 +14,12 @@ SOURCE = '腾讯公开行情（第三方参考，非同花顺原接口）'
 _lock = threading.Lock()
 _cache = {}
 _pending = set()
+_radar_revision = 0
+
+
+def radar_revision():
+    """Wake read-only SSE clients when an asynchronous quote batch arrives."""
+    return _radar_revision
 
 
 def to_tencent_symbol(code):
@@ -50,11 +56,22 @@ def parse_tencent_payload(text, received_at):
             continue
         code = bare + ('.XSHG' if market == 'sh' else '.XSHE')
         lag = (now - tick).total_seconds() * 1000
+        lots = number(6)
         amount = number(37)
+        amount = amount * 10000 if amount is not None and amount >= 0 else None
+        if len(fields) > 35:
+            try:
+                precise = float(fields[35].split('/')[2])
+                if math.isfinite(precise) and precise >= 0:
+                    amount = precise
+            except (IndexError, ValueError):
+                pass
         quotes[code] = dict(code=code, bare_code=bare, name=fields[1], price=price,
                             pre_close=pre, open_price=number(5), tick_time=tick.isoformat(),
                             change_pts=number(31, price-pre), gain_pct=number(32, (price-pre)/pre*100),
-                            amount=amount*10000 if amount is not None and amount >= 0 else None,
+                            amount=amount, high=number(33), low=number(34),
+                            limit_up=number(47), limit_down=number(48), quote_source='公开行情',
+                            volume=lots*100 if lots is not None and 0 <= lots <= 1e15 else None,
                             received_at=now.isoformat(timespec='milliseconds'),
                             lag_ms=round(lag, 1) if now.date() == tick.date() and 0 <= lag <= 600000 else None)
     return quotes
@@ -66,7 +83,7 @@ def _download(url, timeout):
 
 
 def fetch_public_reference_quotes(codes, *, timeout=2.5, ttl=1.5, fetcher=None, clock=None,
-                                  background=False):
+                                  background=False, radar=False):
     """Serve only fresh results. Web callers start a bounded refresh on cache miss."""
     def now():
         return _local(clock()) if clock else datetime.now(TZ)
@@ -75,15 +92,17 @@ def fetch_public_reference_quotes(codes, *, timeout=2.5, ttl=1.5, fetcher=None, 
         return dict(available=bool(quotes), source=SOURCE, fetched_at=stamp.isoformat(timespec='milliseconds'),
                     error=None if quotes else '公开参考行情暂不可用', quotes=quotes)
 
-    selected = dict.fromkeys(BOARD_INDICES)
+    selected = {} if radar else dict.fromkeys(BOARD_INDICES)
     for code in codes or ():
         if to_tencent_symbol(code):
             selected[code] = None
-            if len(selected) == 30:
+            if len(selected) == (80 if radar else 30):
                 break
-    key = tuple(sorted(selected))
+    key = (radar, tuple(sorted(selected)))
     stamp = now()
     unavailable = result(stamp, {})
+    if not selected:
+        return unavailable
     if background:
         unavailable['refreshing'] = True
     with _lock:
@@ -100,6 +119,7 @@ def fetch_public_reference_quotes(codes, *, timeout=2.5, ttl=1.5, fetcher=None, 
         _pending.add(key)
 
     def refresh():
+        global _radar_revision
         try:
             url = 'https://qt.gtimg.cn/q=' + ','.join(map(to_tencent_symbol, selected))
             payload = (fetcher or _download)(url, timeout=timeout)
@@ -114,6 +134,8 @@ def fetch_public_reference_quotes(codes, *, timeout=2.5, ttl=1.5, fetcher=None, 
             if len(_cache) >= 64:
                 _cache.pop(next(iter(_cache)))
             _cache[key] = received, value
+            if radar and value['available']:
+                _radar_revision += 1
         return value
 
     if not background:
@@ -217,3 +239,70 @@ def fetch_public_minute_chart(code, *, timeout=3.0, ttl=10.0, fetcher=None, cloc
 
 def fetch_public_kline_chart(code, *, count=80, timeout=3.0, ttl=60.0, fetcher=None, clock=None):
     return _chart(code, max(1, min(320, int(count))), timeout, ttl, fetcher, clock)
+
+
+def supplement_radar(day, updated, quotes, benchmarks, seed):
+    """Read a bounded public batch without blocking or mutating WS inputs.
+
+    Never replace a present stock (including quarantined references). The
+    statutory engine validates both price limits again before admitting a row.
+    """
+    from .anomaly import calc_limit_down_price, calc_limit_up_price, is_mainboard_10cm_code
+    from .anomaly_radar import STATUTORY_INDICES, stale_tick
+    from .common import DataError, stamp
+    from .providers.base import to_standard_code
+
+    if not updated or not seed or seed.get('is_demo'):
+        return quotes, benchmarks, updated
+    instant = stamp(updated)
+    if instant.date().isoformat() != day or (instant.hour, instant.minute) < (9, 25):
+        return quotes, benchmarks, updated
+    missing = [c for c in STATUTORY_INDICES if not benchmarks.get(c, {}).get('price')
+               or benchmarks[c].get('estimated') or stale_tick(benchmarks[c].get('tick_time'), updated)]
+    candidates = dict.fromkeys(missing)
+    groups = [seed.get('today_severe'), seed.get('tomorrow_severe'),
+              *(seed.get('multi_anomaly') or {}).values(), seed.get('hot_deviations'),
+              seed.get('estimated_watch')]
+    for rows in groups:
+        for row in rows or ():
+            code = row.get('code') if isinstance(row, dict) else None
+            if to_tencent_symbol(code) and code not in quotes and is_mainboard_10cm_code(to_standard_code(code)):
+                candidates[code] = None
+    if not candidates:
+        return quotes, benchmarks, updated
+    requested = list(candidates)[:80]
+    try:
+        batch = fetch_public_reference_quotes(requested, radar=True, background=True, timeout=2, ttl=4)
+    except (OSError, ValueError, RuntimeError):
+        return quotes, benchmarks, updated
+    extra, marks = {}, {}
+    for code, row in batch.get('quotes', {}).items():
+        if code not in requested:
+            continue
+        try:
+            tick = stamp(row['tick_time'])
+            reference = instant
+            # Tencent stamps closing snapshots after 15:00. Compare these
+            # against receipt time, never advance an intraday WS snapshot.
+            if instant.hour >= 15 and tick > instant:
+                received = stamp(row['received_at'])
+                if tick <= received + timedelta(seconds=5):
+                    reference = received if received.date() == instant.date() else tick
+            if stale_tick(tick, reference) or tick.date() != instant.date():
+                continue
+            price, pre = row['price'], row['pre_close']
+            if not all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in (price, pre)):
+                continue
+            if code in missing:
+                marks[code] = dict(row, quote_source='公开行情')
+            else:
+                up, down = row['limit_up'], row['limit_down']
+                if not (down <= price <= up and abs(up-float(calc_limit_up_price(pre))) <= .005
+                        and abs(down-float(calc_limit_down_price(pre))) <= .005):
+                    continue
+                extra[code] = dict(row, quote_source='公开行情')
+            if tick > instant and instant.hour >= 15:
+                instant = tick
+        except (DataError, ArithmeticError, KeyError, TypeError, ValueError):
+            continue
+    return quotes | extra, benchmarks | marks, instant.isoformat()

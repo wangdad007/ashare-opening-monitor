@@ -305,7 +305,7 @@ def sync_notices_to_store(store, days, cache_dir=None, offline=False, trading_da
     days = sorted(set(days))
     existing = store.get_official_notices()
     if not days:
-        return dict(days=[], notices=0, states=len(store.get_anomaly_states()))
+        return dict(days=[], notices=0, states=len(store.get_anomaly_states()), failed_days=[])
     bounds = days + [r['day'] for r in existing]
     if trading_dates is None:
         start, last = min(bounds), max(bounds)
@@ -317,26 +317,42 @@ def sync_notices_to_store(store, days, cache_dir=None, offline=False, trading_da
     for day in days:
         if rank.next_trading_day(day) is None or day not in rank:
             raise DataError('公告同步需要交易日及下一交易日：' + day)
-    imported = []
+    succeeded, failed = [], []
+    count = 0
+    states_count = len(store.get_anomaly_states())
     for day in days:
         if stop is not None and stop.is_set():
             raise DataError('公告准备已停止')
-        imported.extend(asdict(row) for row in fetch_official_day(day, cache_dir, offline))
-    if stop is not None and stop.is_set():
-        raise DataError('公告准备已停止')
-    with store.db:
-        store.db.execute('BEGIN IMMEDIATE')
-        existing = store.get_official_notices()
-        states = _states([row for row in existing if row['day'] not in days] + imported, rank)
-        store.db.executemany('DELETE FROM official_notices WHERE day=?', ((d,) for d in days))
-        store._write_official_notices(imported)
-        # Rebuild all notice-derived states with the current reset matrix (including
-        # s3_reset_day); rows for codes with no old or new notices are untouched.
-        store.db.executemany('DELETE FROM anomaly_states WHERE code=?', {(r['code'],) for r in existing})
-        store._write_anomaly_states(states.values())
-        store.db.executemany('INSERT OR REPLACE INTO official_notice_days VALUES (?,?)',
-                             ((d, sum(row['day'] == d for row in imported)) for d in days))
-    return dict(days=days, notices=len(imported), states=len(states))
+        try:
+            imported = [asdict(row) for row in fetch_official_day(day, cache_dir, offline)]
+        except (DataError, OSError, ValueError):
+            if stop is not None and stop.is_set():
+                raise DataError('公告准备已停止') from None
+            with store.db:
+                store.db.execute('INSERT OR IGNORE INTO official_notice_failures VALUES (?)', (day,))
+            failed.append(day)
+            # Existing single-day callers use DataError to schedule a retry.
+            if len(days) == 1:
+                raise
+            continue
+        if stop is not None and stop.is_set():
+            raise DataError('公告准备已停止')
+        with store.db:
+            store.db.execute('BEGIN IMMEDIATE')
+            existing = store.get_official_notices()
+            states = _states([row for row in existing if row['day'] != day] + imported, rank)
+            store.db.execute('DELETE FROM official_notices WHERE day=?', (day,))
+            store._write_official_notices(imported)
+            # Rebuild all notice-derived states, preserving externally seeded rows
+            # for codes absent from both the old and the imported notices.
+            store.db.executemany('DELETE FROM anomaly_states WHERE code=?', {(r['code'],) for r in existing})
+            store._write_anomaly_states(states.values())
+            store.db.execute('INSERT OR REPLACE INTO official_notice_days VALUES (?,?)', (day, len(imported)))
+            store.db.execute('DELETE FROM official_notice_failures WHERE day=?', (day,))
+        succeeded.append(day)
+        count += len(imported)
+        states_count = len(states)
+    return dict(days=succeeded, notices=count, states=states_count, failed_days=failed)
 
 
 def reconcile_day(store, day, predicted_events):
