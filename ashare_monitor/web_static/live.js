@@ -343,7 +343,6 @@ const pill=(text,tone='amber')=>text?'<span class="riskPill '+esc(tone)+'">'+esc
 const pair=(a,b)=>a+'<small>'+b+'</small>';
 const amountPct=(v,p,n=2)=>pair(num(v,n),pct(p));
 const trigNum=r=>Number.isFinite(r?.trigger_price)&&Number.isFinite(r?.safe_price)&&num(r.trigger_price)===num(r.safe_price)?num(r.trigger_price,3):num(r?.trigger_price);
-const scenario=r=>(r.scenarios||[]).map(s=>num(s.safe_price));
 function syncLines(){
   document.querySelectorAll('.redline').forEach(el=>{el.checked=lines});
 }
@@ -375,7 +374,7 @@ const severeCols=[
   ['安全压制价','safe_price',r=>'<b class="up">'+num(r.safe_price)+'</b>'],
   ['当日空间','today_space_pct',r=>pct(r.today_space_pct)],
   ['次日空间','tomorrow_space_pct',r=>pair(pct(r.tomorrow_space_pct),num(r.tomorrow_trigger_price))],
-  ['基准压制价','safe_price',r=>scenario(r).map((v,i)=>['−1','0','+1'][i]+'% '+v).join('<br>')],sector
+  sector
 ];
 const multiCols=[
   ['风险梯队','tier',tierCell],
@@ -497,7 +496,6 @@ function showRisk(a){
   if(a.is_resumption_10d)info.push(pill('复牌第'+a.resumption_day+'日'));
   if(a.monitoring)info.push(pill('监管中','monitor'));
   if(a.downward_rules?.length)info.push('下行 '+esc(a.downward_rules.join(' / ')));
-  info.push(...scenario(a).map((v,i)=>'<small>'+['−1%','0%','+1%'][i]+' 压制 '+v+'</small>'));
   const row=visible.find(isPicked);
   if(mobile.matches&&row?.risks?.length>1)info.unshift(tierCell(row));
   $('risk').innerHTML=info.map(v=>'<span>'+v+'</span>').join('');
