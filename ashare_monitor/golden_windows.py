@@ -1086,6 +1086,9 @@ def _load_baseline(cache_dir, day, key):
         return None
 
 
+WS_STOP_MARGIN = 16 * MIB
+
+
 class GoldenWindowLiveRunner:
     """Runs 4 full-market golden window emails + 4-hour silent WS active push for V4 + 三板组."""
 
@@ -1097,6 +1100,8 @@ class GoldenWindowLiveRunner:
         self.db = db
         self.sanbanzu_all = dict(sanbanzu_all or {})
         self._pin_retry_at = 0
+        self._session_pins = set()
+        self.ws_stop_reason = None
         self._prepare_threads = []
         self.live_board = LiveBoardTracker(db, self.sanbanzu_all)
         self.board_latency = DayLatency()
@@ -1130,15 +1135,9 @@ class GoldenWindowLiveRunner:
         remaining = max(0, len(self._remaining) - int(after_capture))
         return max(10 * MIB * remaining, self.golden_reserve_bytes * remaining // self._snapshot_slots)
 
-    def _ws_tiers(self):
-        return self._with_anomaly_pins(*self._ws_tiers_without_pins())
-
-    def _ws_tiers_without_pins(self):
+    def _ws_pool(self):
         extra = tuple(self.sanbanzu_all if self.ws_sanbanzu_scope == 'all' else self.sanbanzu_s)
-        full_pool = self.db.rq_watchlist(self.ws_scope, extra_codes=extra)
-        s_pool = self.db.rq_watchlist('v4_s', extra_codes=tuple(self.sanbanzu_s))
-        mini_pool = [c for c in _core_watchlist(self.db)[:20] if tier_rank(self.db.by_obid[c]['v4_tier']) == 0][:10]
-        return full_pool, s_pool, mini_pool
+        return self.db.rq_watchlist(self.ws_scope, extra_codes=extra)
 
     @property
     def anomaly_pins(self):
@@ -1148,28 +1147,26 @@ class GoldenWindowLiveRunner:
     def anomaly_pins(self, pins):
         self.live_board.anomaly_pins = tuple(pins)
 
-    def _pins_need_reconnect(self, accepted, requested, next_tier):
-        missing = set(self.anomaly_pins) - accepted - requested
-        if not missing or next_tier == 'paused' or wall.monotonic() < self._pin_retry_at:
+    def _pins_need_reconnect(self, accepted, requested):
+        missing = set(self.anomaly_pins) - accepted - requested - self._session_pins
+        if not missing or wall.monotonic() < self._pin_retry_at:
             return False
+        # Keep even refused targets across reconnects. Each code can trigger only once.
+        self._session_pins.update(missing)
         self._pin_retry_at = wall.monotonic() + 60
         return True
 
-    def _with_anomaly_pins(self, *pools):
-        return tuple(list(dict.fromkeys([*pool, *self.anomaly_pins])) for pool in pools)
+    def _select_ws_tier(self, guard, full_pool):
+        if self.ws_exhausted or guard.available < self._reserve_bytes() + WS_STOP_MARGIN:
+            return 'paused', []
+        self._session_pins.update(self.anomaly_pins)
+        return 'full', list(dict.fromkeys([*full_pool, *sorted(self._session_pins)]))
 
-    def _select_ws_tier(self, guard, full_pool, s_pool, mini_pool):
-        # Compare base tiers before adding pins so watch-list churn alone
-        # cannot bypass the reconnect cooldown by flipping the quota tier.
-        smaller_core = len(full_pool) > len(s_pool) + 20
-        full_pool, s_pool, mini_pool = self._with_anomaly_pins(full_pool, s_pool, mini_pool)
-        reserve = self._reserve_bytes()
-        ws_headroom = max(0, guard.available - reserve)
-        if guard.persistent_degrade or ws_headroom < 120 * MIB:
-            return ('mini', mini_pool) if ws_headroom >= 16 * MIB else ('paused', [])
-        if smaller_core and ws_headroom < 350 * MIB:
-            return 's_core', s_pool
-        return 'full', full_pool
+    def _stop_ws(self, reason):
+        self.ws_exhausted = True
+        self.ws_stop_reason = reason
+        LOG.warning('WS 停止推送（%s），保留最后行情及 %.0f MiB 给剩余黄金窗',
+                    reason, self._reserve_bytes() / MIB)
 
     def _ws_allows(self, guard, needed_bytes):
         reserve = self._reserve_bytes()
@@ -1318,6 +1315,8 @@ class GoldenWindowLiveRunner:
             'ws_latency_ms': self.ws_runner.latency_stats(),
             'ws_silent_signals': len(self.ws_runner.results),
             'ws_tier_history': self.tier_history,
+            'ws_exhausted': self.ws_exhausted,
+            'ws_stop_reason': self.ws_stop_reason,
             'estimated_bytes_mb': round(estimated / MIB, 2),
             'server_used_mb': round(used / MIB, 2) if used is not None else None,
             'server_limit_mb': round(limit / MIB, 2) if limit is not None else None,
@@ -1390,10 +1389,8 @@ class GoldenWindowLiveRunner:
                 else:
                     if not store.cache_get('rqsdk:prepared:v2:'+day):
                         reserve = self._reserve_bytes()
-                        headroom = guard.available-reserve
-                        floor = next((n*MIB for n in (350, 120, 16) if headroom >= n*MIB), 0)
                         if self.clock() >= at(day, '09:30:00') or not guard.try_record(
-                                64*MIB, reserve=reserve+max(floor, guard.normal_reserve)):
+                                64*MIB, reserve=reserve+max(WS_STOP_MARGIN, guard.normal_reserve)):
                             if not cached:
                                 return
                             LOG.warning('公告已更新，等待盘前历史重建')
@@ -1431,12 +1428,11 @@ class GoldenWindowLiveRunner:
                                                    official_notices=notices, notice_status=status,
                                                    background=True, initial=radar)
             # A separate file avoids racing the main board's background writer.
-            extra = set(self.anomaly_pins)-set(self._ws_tiers_without_pins()[0])
+            extra = set(self.anomaly_pins)-set(self._ws_pool())
             supplement = root/'board_static'/(day+'.radar.json.gz')
             if extra and self.clock() < at(day, '09:30:00') and not supplement.exists():
                 reserve = self._reserve_bytes()
-                floor = next((n*MIB for n in (350, 120, 16) if guard.available-reserve >= n*MIB), 0)
-                if guard.try_record(2*MIB, reserve=reserve+max(floor, guard.normal_reserve)):
+                if guard.try_record(2*MIB, reserve=reserve+max(WS_STOP_MARGIN, guard.normal_reserve)):
                     data = collect_static(sdk, day, sorted(extra), {}, stop=self._stop)
                     if not self._stop.is_set():
                         save_static(supplement, day, data)
@@ -1459,10 +1455,7 @@ class GoldenWindowLiveRunner:
                 LOG.warning('已开盘，跳过米筐底表补拉')
                 return
             reserve = self._reserve_bytes()
-            headroom = guard.available - reserve
-            # Optional history must not itself force a WS tier change.
-            minimum = next((n*MIB for n in (350, 120, 16) if headroom >= n*MIB), 0)
-            if not guard.try_record(8*MIB, reserve=reserve+max(minimum, guard.normal_reserve)):
+            if not guard.try_record(8*MIB, reserve=reserve+max(WS_STOP_MARGIN, guard.normal_reserve)):
                 LOG.warning('配额不足，跳过行情底表')
                 return
             data = collect_static(sdk, day, pool, BOARD_INDICES, stop=self._stop)
@@ -1479,7 +1472,7 @@ class GoldenWindowLiveRunner:
         if not safe_call(sdk.get_trading_dates, day, day):
             raise DataError('米筐交易日历确认当日不开市')
         guard.require_initial_quota()
-        full_pool, s_pool, mini_pool = self._ws_tiers_without_pins()
+        full_pool = self._ws_pool()
         for name, target, extra in (('anomaly-radar', self._prepare_anomaly_radar, ()),
                                     ('board-static', self._prepare_board, (full_pool,))):
             thread = Thread(target=target, args=(sdk, day, guard, *extra), name=name, daemon=True)
@@ -1488,14 +1481,14 @@ class GoldenWindowLiveRunner:
                 self._prepare_threads.append(thread)
             except RuntimeError:
                 LOG.warning('准备线程 %s 不可用，跳过', name)
-        LOG.info('启动【4 黄金窗邮件 + 4 小时 V4/三板组实时推送】双通道监控：WS 满配 %s 只（S级降档 %s 只，保留 %.0f MiB 给黄金窗邮件）',
-                 len(full_pool), len(s_pool), self._reserve_bytes() / MIB)
+        LOG.info('启动【4 黄金窗邮件 + 4 小时 V4/三板组实时推送】双通道监控：WS 满配 %s 只（另加异动必盯股，额度耗尽直接停止，不降档，保留 %.0f MiB 给黄金窗邮件）',
+                 len(full_pool), self._reserve_bytes() / MIB)
 
         try:
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix='golden-win') as executor:
                 worker = executor.submit(self._golden_loop, sdk, day, guard)
                 try:
-                    self._ws_loop(sdk, day, guard, full_pool, s_pool, mini_pool)
+                    self._ws_loop(sdk, day, guard, full_pool)
                 finally:
                     self._stop.set()
                     worker.result()
@@ -1515,11 +1508,13 @@ class GoldenWindowLiveRunner:
             'ws_latency_ms': self.ws_runner.latency_stats(),
             'ws_silent_signals': len(self.ws_runner.results),
             'ws_tier_history': self.tier_history,
+            'ws_exhausted': self.ws_exhausted,
+            'ws_stop_reason': self.ws_stop_reason,
             'estimated_bytes_mb': round(guard.estimated_bytes / MIB, 2),
             'telemetry': str(telemetry_path),
         }
 
-    def _ws_loop(self, sdk, day, guard, full_pool, s_pool, mini_pool):
+    def _ws_loop(self, sdk, day, guard, full_pool):
         close_deadline = at(day, '15:01:00')
         while not self._stop.is_set() and self.clock() < close_deadline and self.clock().date().isoformat() == day:
             session = _session_interval(day, self.clock())
@@ -1533,18 +1528,20 @@ class GoldenWindowLiveRunner:
             if self.ws_exhausted:
                 self._stop.wait(5)
                 continue
-            tier_name, pool = self._select_ws_tier(guard, full_pool, s_pool, mini_pool)
-            if not pool:
-                LOG.warning('WS 额度已触发保护线（保留 %.0f MiB 专供黄金窗邮件），暂停 WS 推送，继续准时守候剩余黄金窗',
-                            self._reserve_bytes() / MIB)
-                self._stop.wait(10)
-                continue
-            self._run_ws_segment(sdk, day, end, tier_name, pool, guard, full_pool, s_pool, mini_pool)
+            tier_name, pool = self._select_ws_tier(guard, full_pool)
+            if tier_name == 'paused':
+                if guard.usage()[2] is None:
+                    self._stop.wait(5)
+                    continue
+                self._stop_ws('quota_reserve')
+            else:
+                self._run_ws_segment(sdk, day, end, tier_name, pool, guard)
             self.write_telemetry(day, guard)
 
-    def _run_ws_segment(self, sdk, day, end, tier_name, pool, guard, full_pool, s_pool, mini_pool):
+    def _run_ws_segment(self, sdk, day, end, tier_name, pool, guard):
         ids = {*BOARD_INDICES, *STATUTORY_INDICES, *pool}
-        pins_at_start = set(self.anomaly_pins)
+        self._session_pins.update(self.anomaly_pins)
+        pins_at_start = self._session_pins.copy()
         ids.update(pins_at_start)
         ws = RqLiveWsClient(timeout=5)
         accounted = 0
@@ -1598,7 +1595,8 @@ class GoldenWindowLiveRunner:
             while not self._stop.is_set() and self.clock() < end:
                 # Allow for the next 64 KiB socket read including our 25% accounting margin.
                 if not self._ws_allows(guard, int((ws.wire_bytes - accounted + 65536) * 1.25)):
-                    LOG.info('WS 接近预留保护线，主动断开并检查是否降档')
+                    if guard.usage()[2] is not None:
+                        self._stop_ws('quota_reserve')
                     break
                 ws.sock.settimeout(min(0.15, max(0.02, min(step, board_step) - wall.monotonic())))
                 msg = None
@@ -1651,27 +1649,24 @@ class GoldenWindowLiveRunner:
                         batch.clear()
                         if self.ws_runner.frames % 20 == 0 and self.ws_runner.ws_lags_ms:
                             lat = self.ws_runner.latency_stats()
-                            LOG.info('WS 4小时心跳[%s]：已处理 %s 帧，中位延迟 %.0f ms（≤3秒 %.1f%%），总估算已用 %.1f MiB',
+                            estimated, used, limit = guard.usage()
+                            server = f'{used/MIB:.1f}/{limit/MIB:.1f} MiB' if limit else '未计量或不可用'
+                            LOG.info('WS 4小时心跳[%s]：已处理 %s 帧，中位延迟 %.0f ms（≤3秒 %.1f%%），'
+                                     '服务端已用/限额 %s，本地累计估算 %.1f MiB',
                                      tier_name, self.ws_runner.frames, lat['median'], lat['within_3s_pct'],
-                                     guard.estimated_bytes / MIB)
+                                     server, estimated / MIB)
                             self.write_telemetry(day, guard)
-                    next_tier, _ = self._select_ws_tier(guard, full_pool, s_pool, mini_pool)
-                    if self._pins_need_reconnect(accepted, pins_at_start, next_tier):
+                    if guard.available < self._reserve_bytes() + WS_STOP_MARGIN:
+                        if guard.usage()[2] is not None:
+                            self._stop_ws('quota_reserve')
                         break
-                    if next_tier != tier_name:
-                        LOG.warning('WS 流量保护触发自动平滑降档：%s → %s（确保全天不断流且保底 4 封邮件）',
-                                    tier_name, next_tier)
+                    if self._pins_need_reconnect(accepted, ids):
                         break
                     step += 3 * (1 + int((wall.monotonic() - step) // 3))
                 if wall.monotonic() - last_feed > 30 and in_window(self.clock().time(), '09:30:30', '14:59:30'):
                     raise ConnectionError('米筐行情心跳超时')
         except WsQuotaExceeded:
-            if tier_name == 'mini':
-                LOG.warning('米筐 WebSocket 返回 4003 配额超限，停止 WS 推送（仍守候黄金窗）')
-                self.ws_exhausted = True
-                return
-            guard.degrade()
-            LOG.warning('米筐 WebSocket 返回 4003，自动降档至核心小池保活')
+            self._stop_ws('4003')
         except (DataError, OSError) as exc:
             LOG.warning('米筐 WebSocket 断开（%s），3 秒后重连', type(exc).__name__)
             wall.sleep(3)
@@ -1777,11 +1772,11 @@ def add_arguments(parser):
     parser.add_argument('--reports-dir', type=Path)
     parser.add_argument('--cache-dir', type=Path)
     parser.add_argument('--ws-scope', choices=('v4', 'v4_s'), default='v4',
-                        help='4小时WS主动推送股票池：v4(全V4 425只，超预算自动平滑降档至S级) 或 v4_s(S级145只)')
+                        help='4小时WS主动推送股票池：v4(全V4 425只，额度耗尽停止) 或 v4_s(S级145只)')
     parser.add_argument('--ws-sanbanzu-scope', choices=('all', 's'), default='all',
                         help='4小时WS叠加三板组档位：all(全120只) 或 s(S级57只)')
-    parser.add_argument('--daily-budget-mb', type=float, default=850)
-    parser.add_argument('--safety-floor-mb', type=float, default=80)
+    parser.add_argument('--daily-budget-mb', type=float, default=960)
+    parser.add_argument('--safety-floor-mb', type=float, default=40)
     parser.add_argument('--golden-reserve-mb', type=float, default=60,
                         help='专供 4 封全市场黄金窗邮件的保底流量额度（默认 60 MiB，WS 绝不抢占）')
     parser.add_argument('--send-email', action='store_true',

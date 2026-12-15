@@ -79,7 +79,9 @@ class QuotaGuard:
             if self.server_limit is None:
                 return 0
             pending = self.pending_on_refresh + self.estimated_bytes - self.estimate_on_refresh
-            projected = max(self.estimated_bytes, self.server_used + pending)
+            projected = self.server_used + pending
+            if self.server_limit == 0:
+                projected = max(self.estimated_bytes, projected)
             daily = self.daily_budget - projected
             if self.server_limit == 0:
                 return max(0, daily)

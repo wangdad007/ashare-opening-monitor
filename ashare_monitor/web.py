@@ -699,6 +699,10 @@ class Dashboard:
         if tele:
             telemetry = pick(tele, ('day', 'updated_at', 'ws_frames', 'ws_silent_signals', *QUOTA))
             telemetry['ws_latency_ms'] = pick(tele.get('ws_latency_ms'), set(LATENCY.values()) | set(LATENCY))
+            if isinstance(tele.get('ws_exhausted'), bool):
+                telemetry['ws_exhausted'] = tele['ws_exhausted']
+            if tele.get('ws_stop_reason') in ('4003', 'quota_reserve'):
+                telemetry['ws_stop_reason'] = tele['ws_stop_reason']
             telemetry['ws_tier_history'] = []
             for item in list_items(tele.get('ws_tier_history')):
                 if isinstance(item, dict):

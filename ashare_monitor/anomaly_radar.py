@@ -402,7 +402,7 @@ def pinned_codes(radar):
     rows = radar['today_severe'] + radar['tomorrow_severe']
     for group in radar['multi_anomaly'].values():
         rows.extend(group)
-    rows.extend(radar['hot_deviations'][:25])
+    # Hot rankings include estimated prices and are display-only.
     return tuple(dict.fromkeys([*radar.get('watch_codes', ()), *(r['code'] for r in rows)]))[:50]
 
 

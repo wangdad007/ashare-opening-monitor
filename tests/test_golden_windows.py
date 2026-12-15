@@ -449,7 +449,7 @@ class TestGoldenWindows(unittest.TestCase):
                 self.assertEqual(mock_send.call_count, 4)
                 self.assertEqual(len(read_ledger(dispatcher.path)), 4)
 
-    def test_ws_three_tier_stepdown_preserves_golden_reserve(self):
+    def test_ws_full_until_stop_preserves_golden_reserve(self):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
             cfg = {'data_dir': str(folder), 'reports_dir': str(folder), 'email': {'port': 465, 'ssl': True}}
@@ -460,30 +460,33 @@ class TestGoldenWindows(unittest.TestCase):
                 self.db, self.sbz_all, self.sbz_s, g_disp, ws_runner,
                 cache_dir=folder / 'cache', reports_dir=folder / 'reports', golden_reserve_mb=60.0,
             )
-            full_p, s_p, mini_p = live._ws_tiers()
+            full_p = live._ws_pool()
             self.assertEqual(len(full_p), 526)
-            self.assertEqual(len(s_p), 198)
-            self.assertEqual(len(mini_p), 10)
-
             used = [0]
             guard = QuotaGuard(lambda: {'bytes_limit': 1024 * MIB, 'bytes_used': used[0]},
                                daily_budget_mb=850, safety_floor_mb=80, refresh_seconds=1)
             guard.refresh()
-            # Full headroom (850 - 60 = 790 MiB) -> full tier (526 stocks)
-            self.assertEqual(live._select_ws_tier(guard, full_p, s_p, mini_p)[0], 'full')
+            for amount in (0, 460, 230, 84):
+                guard.record(amount * MIB)
+                self.assertEqual(live._select_ws_tier(guard, full_p), ('full', full_p))
+            guard.record(1)
+            self.assertEqual(live._select_ws_tier(guard, full_p), ('paused', []))
+            self.assertTrue(guard.allows(60 * MIB))
 
-            # Consumed 460 MiB -> available 390 -> ws_headroom 330 < 350 -> steps down to s_core (198 stocks)
-            guard.record(460 * MIB)
-            self.assertEqual(live._select_ws_tier(guard, full_p, s_p, mini_p)[0], 's_core')
-
-            # Consumed 690 MiB -> available 160 -> ws_headroom 100 < 120 -> steps down to mini (10 stocks)
-            guard.record(230 * MIB)
-            self.assertEqual(live._select_ws_tier(guard, full_p, s_p, mini_p)[0], 'mini')
-
-            # Consumed 780 MiB -> available 70 -> ws_headroom 10 < 16 -> WS pauses, golden reserve still allows 8 MiB!
-            guard.record(90 * MIB)
-            self.assertEqual(live._select_ws_tier(guard, full_p, s_p, mini_p)[0], 'paused')
-            self.assertTrue(guard.allows(8 * MIB))
+    def test_metered_reconciles_only_old_estimates(self):
+        for limit, projected in [(1024, 520 + 12), (0, 760 + 12)]:
+            sec = [0]
+            guard = QuotaGuard(lambda: dict(bytes_limit=limit*MIB, bytes_used=520*MIB),
+                               960, 40, clock=lambda: sec[0])
+            guard.refresh()
+            guard.record(760*MIB)
+            sec[0] = 25
+            guard.record(10*MIB)
+            sec[0] = 60
+            guard.refresh()
+            self.assertTrue(guard.try_record(2*MIB, reserve=60*MIB))
+            self.assertEqual(guard.available, (960-projected)*MIB)
+            self.assertFalse(guard.try_record(guard.available, reserve=1))
 
     def test_baseline_cache_roundtrip_and_scheduler_four_windows(self):
         with TemporaryDirectory() as tmp:

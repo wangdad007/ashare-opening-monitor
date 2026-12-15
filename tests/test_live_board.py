@@ -136,7 +136,7 @@ def test_ws_disk_failure_recovers(db, tmp_path, monkeypatch, caplog):
         replace(src, dest)
 
     monkeypatch.setattr(gw.os, 'replace', atomic)
-    live._run_ws_segment(sdk, DAY, START+timedelta(minutes=1), 'full', [CODE], guard, [CODE], [], [])
+    live._run_ws_segment(sdk, DAY, START+timedelta(minutes=1), 'full', [CODE], guard)
     assert runner.process.call_count == 2 and not sdk.mock_calls and ws.subscribe.call_count == 1
     assert '快照更新失败' in caplog.text and len(calls) == 2
     assert [p.name for p in (tmp_path/DAY).iterdir()] == ['live_board.json']
@@ -178,7 +178,8 @@ def test_http_telemetry_and_whitelist(http, folder):
     for path in ('/live', '/live.js', '/live.css'):
         assert request(path)[0] == 200
     (folder/'ws_telemetry.json').write_text(json.dumps(dict(ws_frames=84, ws_latency_ms=dict(median=800),
-        ws_tier_history=[dict(tier='mini', token='forbidden', requested_count=8, accepted_count=7,
+        ws_exhausted=True, ws_stop_reason='4003',
+        ws_tier_history=[dict(tier='full', token='forbidden', requested_count=8, accepted_count=7,
                               missing_pins=[CODE, 'forbidden'])], server_used_mb=52, password='forbidden')))
     (folder/'0925-a.json').write_text(json.dumps(dict(headline='token=forbidden /tmp/forbidden', active_leaders=[
         dict(name='a@example.org', price=float('nan'), secret='forbidden', sector={'x': 'forbidden'})])))
@@ -187,6 +188,7 @@ def test_http_telemetry_and_whitelist(http, folder):
     assert status == 200 and not any(x in body for x in ('forbidden', '/tmp', '@example', 'NaN'))
     payload = json.loads(body)
     assert not payload['has_live_board'] and payload['has_telemetry']
+    assert payload['ws_telemetry']['ws_exhausted'] and payload['ws_telemetry']['ws_stop_reason'] == '4003'
     tier = payload['ws_telemetry']['ws_tier_history'][0]
     assert tier['missing_pins'] == [CODE] and (tier['requested_count'], tier['accepted_count']) == (8, 7)
     assert payload['ws_telemetry']['ws_frames'] == 84 and payload['available_days'] == [DAY]
@@ -582,7 +584,7 @@ def test_ws_board_flush_before_strategy(db, tmp_path, monkeypatch, interval):
 
     runner.process.side_effect = process
     ws.recv_json.side_effect = receive
-    live._run_ws_segment(Mock(), DAY, START+timedelta(minutes=1), 'full', [CODE], guard, [CODE], [], [])
+    live._run_ws_segment(Mock(), DAY, START+timedelta(minutes=1), 'full', [CODE], guard)
     assert settlements == [(3, 12), (6, 13)]
     assert json.loads(path.read_text())['frames'] == 2
     assert ws.subscribe.call_count == 1
@@ -862,3 +864,37 @@ def test_chart_depth_and_surge_are_bounded_and_whitelisted(db, tmp_path, folder)
     assert 'private' not in json.dumps(chart)
     public = app.live_board(DAY)['live_board']
     assert 'surge_history' not in public and 'book' not in public['stocks'][0]
+
+
+@pytest.mark.parametrize('reason', ['4003', 'quota_reserve'])
+def test_quota_stop_keeps_board_and_golden_worker_alive(db, tmp_path, monkeypatch, reason):
+    runner = Mock(frames=0, results=[])
+    runner.latency_stats.return_value = {}
+    live = gw.GoldenWindowLiveRunner(db, {}, {}, Mock(), runner, cache_dir=tmp_path,
+                                    reports_dir=tmp_path, clock=lambda: START)
+    feed(live.live_board, 0)
+    live.live_board.write_snapshot(tmp_path, DAY)
+    path = tmp_path / DAY / 'live_board.json'
+    original = path.read_bytes()
+    guard = gw.QuotaGuard(lambda: dict(bytes_limit=1024*gw.MIB, bytes_used=0), 960, 40)
+    guard.refresh()
+    ws = Mock(wire_bytes=0)
+    ws.subscribe.side_effect = gw.WsQuotaExceeded(4003)
+    factory = Mock(return_value=ws)
+    monkeypatch.setattr(gw, 'RqLiveWsClient', factory)
+    monkeypatch.setattr(gw, 'live_token', lambda: 'offline')
+    if reason == 'quota_reserve':
+        guard.record(890*gw.MIB)
+
+    def wait(seconds):
+        assert live.ws_exhausted and not live._stop.is_set()
+        assert guard.allows(live._reserve_bytes()) and not guard.persistent_degrade
+        live._stop.set()
+
+    monkeypatch.setattr(live._stop, 'wait', wait)
+    live._ws_loop(Mock(), DAY, guard, [CODE])
+    assert factory.call_count == ws.close.call_count == int(reason == '4003')
+    assert path.read_bytes() == original and CODE in live.live_board.latest
+    telemetry = json.loads((tmp_path / DAY / 'ws_telemetry.json').read_text())
+    assert telemetry['ws_exhausted'] and telemetry['ws_stop_reason'] == reason
+    assert live._select_ws_tier(Mock(available=900*gw.MIB), [CODE]) == ('paused', [])

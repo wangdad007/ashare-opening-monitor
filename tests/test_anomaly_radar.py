@@ -192,9 +192,8 @@ def test_cached_runner_without_network(tmp_path, db, monkeypatch):
     sdk = Mock()
     live._prepare_anomaly_radar(sdk, DAY, Mock())
     assert not sdk.mock_calls and live.anomaly_pins == (RQ,)
-    assert all(RQ in pool for pool in live._ws_tiers())
-    tier, stocks = live._select_ws_tier(Mock(available=100*gw.MIB, persistent_degrade=True), [], [], [])
-    assert tier == 'mini' and RQ in stocks
+    tier, stocks = live._select_ws_tier(Mock(available=100*gw.MIB, persistent_degrade=True), [])
+    assert tier == 'full' and RQ in stocks
 
 
 def test_s3_and_downside_and_streak():
@@ -238,7 +237,7 @@ def test_one_rejected_benchmark_keeps_strategy_and_other_index(db, tmp_path, mon
     monkeypatch.setattr(gw, 'RqLiveWsClient', Mock(return_value=ws))
     monkeypatch.setattr(gw, 'live_token', lambda: 'offline')
     monkeypatch.setattr(gw, 'wall', Mock(monotonic=Mock(side_effect=iter(range(0, 1000, 4)))))
-    live._run_ws_segment(Mock(), DAY, dt+timedelta(minutes=1), 'full', [RQ], guard, [RQ], [], [])
+    live._run_ws_segment(Mock(), DAY, dt+timedelta(minutes=1), 'full', [RQ], guard)
     assert live.live_board.statutory_benchmarks.keys() == {INDEX}
     assert runner.process.call_count == 1
     assert [q.code for q in runner.process.call_args.args[0]] == [RQ]
@@ -319,7 +318,7 @@ def test_partial_ws_confirmation_retries_missing_only(db, tmp_path, monkeypatch,
     ws.subscribe.side_effect = subscribe
     monkeypatch.setattr(gw, 'RqLiveWsClient', Mock(return_value=ws))
     monkeypatch.setattr(gw, 'live_token', lambda: 'offline')
-    live._run_ws_segment(Mock(), DAY, t, 'full', ['600000.XSHG'], Mock(), [], [], [])
+    live._run_ws_segment(Mock(), DAY, t, 'full', ['600000.XSHG'], Mock())
     info = live.tier_history[-1]
     assert info['accepted_count'] == info['requested_count'] - 1
     assert not info['statutory_complete'] and info['missing_statutory'] == [INDEX]
@@ -378,7 +377,7 @@ def test_warmup_fills_middle_of_last_thirty_sessions(tmp_path, db, monkeypatch):
     store.close()
 
 
-def test_new_pin_requested_but_not_confirmed_restarts_segment(db, tmp_path, monkeypatch):
+def test_refused_base_stock_becoming_urgent_does_not_restart(db, tmp_path, monkeypatch):
     t = at(DAY, '10:00:00')
     pool = ['600000.XSHG', RQ]
     live = gw.GoldenWindowLiveRunner(db, {}, {}, Mock(), Mock(), cache_dir=tmp_path, reports_dir=tmp_path,
@@ -391,15 +390,14 @@ def test_new_pin_requested_but_not_confirmed_restarts_segment(db, tmp_path, monk
     def receive():
         live.anomaly_pins = (RQ,)
         if ws.recv_json.call_count > 1:
-            pytest.fail('unconfirmed pin did not trigger reconnect')
+            live._stop.set()
 
     ws.recv_json.side_effect = receive
     monkeypatch.setattr(gw, 'RqLiveWsClient', Mock(return_value=ws))
     monkeypatch.setattr(gw, 'live_token', lambda: 'offline')
     monkeypatch.setattr(gw, 'wall', Mock(monotonic=Mock(side_effect=iter(range(0, 1000, 4)))))
-    monkeypatch.setattr(live, '_select_ws_tier', lambda *args: ('full', pool))
-    live._run_ws_segment(Mock(), DAY, t+timedelta(minutes=1), 'full', pool, guard, pool, [], [])
-    assert ws.recv_json.call_count == 1
+    live._run_ws_segment(Mock(), DAY, t+timedelta(minutes=1), 'full', pool, guard)
+    assert ws.recv_json.call_count == 2
     ws.close.assert_called_once()
 
 
@@ -452,17 +450,17 @@ def test_refresh_pins_watchlist_quota_and_cooldown(db, tmp_path, monkeypatch):
     assert set(live.anomaly_pins) == {RQ, '600000.XSHG'}
     now = [100]
     monkeypatch.setattr(gw, 'wall', Mock(monotonic=lambda: now[0]))
-    assert not live._pins_need_reconnect(set(), set(), 'paused')
-    assert live._pins_need_reconnect(set(), set(), 'mini')
+    assert live._pins_need_reconnect(set(), set())
     path.write_text('{}')
     tracker.anomaly_context['precomputed'] = market([12.3, 13.5, 14.8, 16.2, 17.8, 19.55, 21.4, 23.4])
     tracker.build_snapshot()
     assert live.anomaly_pins == (RQ,)
     now[0] += 59
-    assert not live._pins_need_reconnect(set(), set(), 'full')
+    assert not live._pins_need_reconnect(set(), set())
     now[0] += 1
-    assert not live._pins_need_reconnect({RQ}, set(), 'full')
-    assert live._pins_need_reconnect(set(), set(), 'full')
+    assert not live._pins_need_reconnect({RQ}, set())
+    assert not live._pins_need_reconnect(set(), set())
+    assert set(live._select_ws_tier(Mock(available=100*gw.MIB), [])[1]) == {RQ, '600000.XSHG'}
 
 
 def test_price_window_roll_span_and_independent_resets():
@@ -476,3 +474,27 @@ def test_price_window_roll_span_and_independent_resets():
     assert state.sev_reset_day == tomorrow and len(rolled.s2_anchors) == 1
     assert len(rolled.s3_anchors) == len(a.s3_anchors) + 1
     assert rolled.price_ratios[0] == (11., 10.) and a.pre_close == 10.
+
+
+def test_hot_boundary_never_reconnects_and_urgent_requests_are_sticky(db, tmp_path, monkeypatch):
+    live = gw.GoldenWindowLiveRunner(db, {}, {}, Mock(), Mock(), cache_dir=tmp_path, reports_dir=tmp_path)
+    now = [0]
+    monkeypatch.setattr(gw, 'wall', Mock(monotonic=lambda: now[0]))
+    hot = [dict(code=f'600{i:03}.XSHG', estimated=True) for i in range(26)]
+    radar = dict(today_severe=[], tomorrow_severe=[], multi_anomaly={}, hot_deviations=hot)
+    for _ in range(77):
+        now[0] += 60
+        hot[24], hot[25] = hot[25], hot[24]
+        live.anomaly_pins = pinned_codes(radar)
+        assert not live._pins_need_reconnect(set(), set())
+        assert len(radar['hot_deviations']) == 26
+
+    guard = Mock(available=100*gw.MIB)
+    for minute, i in enumerate((24, 25, 24, 25)):
+        now[0] += 60
+        radar['today_severe'] = [hot[i]]
+        live.anomaly_pins = pinned_codes(radar)
+        assert live._pins_need_reconnect(set(), set()) == (minute < 2)
+        _, pool = live._select_ws_tier(guard, [RQ])
+        assert not live._pins_need_reconnect({RQ}, set(pool))
+    assert set(pool) == {RQ, hot[24]['code'], hot[25]['code']}

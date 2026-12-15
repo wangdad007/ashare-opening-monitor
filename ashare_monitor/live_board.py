@@ -147,7 +147,7 @@ class LiveBoardTracker:
                          frames=0, quota=dict.fromkeys(QUOTA))
 
     def retain_channels(self, accepted):
-        # A quota downgrade must not leave former subscriptions in the rankings.
+        # After reconnect, only confirmed stock channels can supply live rankings.
         for code in self.invalid_references.keys() - accepted:
             del self.invalid_references[code]
         for code in self.statutory_benchmarks.keys() - accepted:

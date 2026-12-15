@@ -30,9 +30,9 @@ services:
       - --ws-sanbanzu-scope
       - all
       - --daily-budget-mb
-      - "850"
+      - "960"
       - --safety-floor-mb
-      - "80"
+      - "40"
       - --golden-reserve-mb
       - "60"
       - --send-email
