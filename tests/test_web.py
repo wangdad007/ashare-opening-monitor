@@ -881,7 +881,7 @@ const fetch=()=>new Promise(resolve=>respond=resolve);
 data={day:'2026-12-14'};
 const base={code:'600000.XSHG',name:'样例',trigger_price:10,rule_label:'复牌',s1_count:3,
   start_day:'2026-12-10',end_day:data.day,window_days:3,window_limit:10,limit_up_triggers:true};
-const other={...base,rule_label:'临近百分百',trigger_price:12,start_day:'2026-12-11'};
+const other={...base,rule_label:'临近百分百',deviation_pct:68.4,trigger_price:12,start_day:'2026-12-11'};
 board={is_demo:true,anomaly_radar:{by_code:{[base.code]:base},today_severe:[base],
   tomorrow_severe:[{...base,tomorrow_limit_up_triggers:true,tomorrow_rule:'S3+',tomorrow_window_days:19,
     tomorrow_trigger_price:11,tomorrow_start_day:'2026-12-01'}],
@@ -892,7 +892,7 @@ assert.match($('quotes').innerHTML,/今日将触.*明日将触/);
 radarTab=1;
 classic();
 assert.equal(visible.length,1);
-assert.match($('quotes').innerHTML,/复牌10日.*10日3次.*临近100%/);
+assert.match($('quotes').innerHTML,/复牌10日.*10日3次.*10日偏离68%/);
 $('quotes').onclick({target:{closest:s=>s==='button'?null:{dataset:{index:0,tier:2}}}});
 respond({ok:true,json:()=>({code:base.code,anomaly:base,minute:{source:'mock',points:[{t:'10:00',price:10}]},
   kline:{source:'mock',bars:[{date:data.day,open:10,high:11,low:9,close:10}]}})});

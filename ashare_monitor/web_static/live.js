@@ -353,7 +353,8 @@ document.querySelectorAll('.redline').forEach(el=>el.onchange=()=>{
   syncLines();draw();
 });
 syncLines();
-const windowCell=r=>pair(pct(r.deviation_pct),esc(r.rule_label));
+const ruleText=v=>v==='预计3次异动'?'两次异动':v;
+const windowCell=r=>pair(pct(r.deviation_pct),esc(ruleText(r.rule_label)));
 const commonCols=[
   ['★/序号','star',(r,i)=>star(r)+(i+1)],
   ['代码','bare_code',r=>esc(r.bare_code||r.code?.slice?.(0,6))],
@@ -364,7 +365,7 @@ let pickedTier='',pickedRecord='';
 const recordKey=r=>[r.status,r.rule,r.day,r.start_date,r.end_date,r.start,r.end].join('/');
 const isPicked=r=>r.code===picked&&(group!==7||radarTab!==3||recordKey(r)===pickedRecord);
 const tierCell=r=>r.risks.map((v,i)=>
-  '<span data-tier="'+i+'" title="'+esc(v.rule_label||v.tier)+'">'+pill(v.tier,v===r.activeRisk?v.badge_tone:'monitor')+'</span>'
+  '<span data-tier="'+i+'" title="'+esc(ruleText(v.rule_label)||v.tier)+'">'+pill(v.tier,v===r.activeRisk?v.badge_tone:'monitor')+'</span>'
 ).join('');
 const severeCols=[
   ['触发梯队','tier',tierCell],
@@ -387,7 +388,7 @@ const multiCols=[
 const hotCols=[
   ['涨幅%','gain_pct',r=>pair(change(r.gain_pct),esc(r.streak_label||''))],
   ['涨幅偏离值','deviation_pct',windowCell],
-  ['当日空间','today_space_pct',r=>pair(pct(r.today_space_pct),esc(r.rule_label))],
+  ['当日空间','today_space_pct',r=>pair(pct(r.today_space_pct),esc(ruleText(r.rule_label)))],
   ['次日空间','tomorrow_space_pct',r=>pair(pct(r.tomorrow_space_pct),esc(r.tomorrow_rule_label))],
   ['触发 / 压制','trigger_price',r=>pair(trigNum(r),num(r.safe_price))],sector
 ];
@@ -414,7 +415,7 @@ function radarCard(r){
   const quote=item(r.code)||r;
   return `<td><div class="cardHead">${star(r)}<strong>${esc(r.name)}</strong> ${esc(r.code.slice(0,6))}
     <b class="${color(quote.gain_pct??r.gain_pct)}">${num(quote.price??r.price)}　${change(quote.gain_pct??r.gain_pct)}</b></div>
-    <div class="tiers">${r.risks?.length&&r.tier?tierCell(r):''} ${esc(r.rule_label||r.rule||r.status||'')} ${progress}</div>
+    <div class="tiers">${r.risks?.length&&r.tier?tierCell(r):''} ${esc(ruleText(r.rule_label)||r.rule||r.status||'')} ${progress}</div>
     <div class="cardStats">${radarTab===3?recentCols.map(([label,,format])=>`<span>${label}<b>${format(r)}</b></span>`).join(''):
       [['触发价',trigNum(r)],['安全压制价',num(r.safe_price)],['今日空间',pct(r.today_space_pct)],['明日空间',pct(r.tomorrow_space_pct)]].map(([label,v])=>`<span>${label}<b>${v}</b></span>`).join('')}</div>
     ${r.estimated||r.benchmark_estimated?'昨收估算 ':''}${r.benchmark_stale?'基准陈旧 ':''}${r.forecast?'明日推演 ':''}
@@ -442,7 +443,7 @@ function radarTable(query){
   }else if(radarTab===1){
     add(multi.resumption_10d,()=>'复牌10日');
     add(multi.s1_multi,r=>'10日'+r.s1_count+'次');
-    add(multi.near_s2,()=>'临近100%');
+    add(multi.near_s2,r=>'10日偏离'+(Number.isFinite(r.deviation_pct)?Math.round(r.deviation_pct)+'%':'线'));
   }else if(radarTab===2)add(a.hot_deviations,()=>'');
   const grouped=Array.from(map.values(),risks=>{
     const activeRisk=risks.find(v=>v.code===picked&&v.tierKey===pickedTier)||risks[0];
@@ -484,7 +485,7 @@ function showRisk(a){
   $('risk').hidden=!a;
   $('lineSwitch').hidden=!Number.isFinite(a?.trigger_price);
   if(!a)return;
-  const info=[pill(a.rule_label,a.badge_tone),pill('第'+(a.window_days??'—')+'/'+(a.window_limit??'—')+'日'),
+  const info=[pill(ruleText(a.rule_label),a.badge_tone),pill('第'+(a.window_days??'—')+'/'+(a.window_limit??'—')+'日'),
     '起算 '+esc(a.start_day?.slice(5))+' · 剩 '+esc(a.days_to_roll_off)+' 日滑出',
     (a.forecast?'推演偏离 ':'当前偏离 ')+pct(a.deviation_pct),(a.forecast?'推演触发价 ':a.estimated||a.benchmark_estimated?'估算触发价 ':'实时触发价 ')+trigNum(a)+' ('+pct(a.trigger_gain_pct)+')',
     '<b class="up">安全压制价 '+num(a.safe_price)+' ('+pct(a.safe_gain_pct)+')</b>',

@@ -238,7 +238,7 @@ def evaluate_anomaly_radar(precomputed, rank, quotes, benchmarks, official_notic
             if count >= 3:
                 severe.append(s1)
             else:
-                s1.update(rule='A1+', rule_label='预计3次异动')
+                s1.update(rule='A1+', rule_label='两次异动')
             special['s1_multi'] = s1
         if not severe:
             continue
