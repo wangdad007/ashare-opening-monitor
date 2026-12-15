@@ -165,6 +165,7 @@ main{flex:1;overflow:auto;margin:0 auto;padding:12px 0;grid-auto-rows:max-conten
 #grid.radar td .sourceLine{display:block;color:var(--muted)}
 #grid.radar td small{display:block;font-size:11px}
 #grid.radar td:last-child{color:var(--muted);font-size:11px}
+#grid.radar tr[data-ended] :is(td,strong,b){color:var(--muted)}
 #grid.radar tr.section td,#grid.radar tr.blank td{position:static;width:auto;background:var(--soft);font-weight:600;padding:7px 10px;text-align:left;color:var(--blue)}
 #grid.radar tr.blank td{text-align:center;color:var(--muted);background:var(--paper);padding:22px}
 #grid.radar th:hover{color:var(--blue)}

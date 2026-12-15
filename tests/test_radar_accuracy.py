@@ -105,7 +105,7 @@ def test_premarket_estimates_are_a_separate_live_state(replay):
     assert preview['premarket_estimate'] and preview['coverage_count'] == 0
     assert preview['estimated_count'] == len(market.stocks)
     assert preview['estimated_watch'] and all(r['quote_source'] == '盘前估算' for r in preview['estimated_watch'])
-    assert preview['hot_deviations'] and not any(not r['estimated'] for r in preview['hot_deviations'])
+    assert not preview['hot_deviations']
     active = evaluate_anomaly_radar(market, rank, {}, {}, notices, premarket=False)
     assert not active['premarket_estimate'] and not active['by_code']
     assert not active['today_severe'] and not active['tomorrow_severe'] and not active['hot_deviations']

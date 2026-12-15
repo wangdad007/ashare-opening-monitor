@@ -204,7 +204,7 @@ def test_s3_and_downside_and_streak():
     assert radar['today_severe'][0]['rule'] == 'S3+'
     assert radar['today_severe'][0]['window_days'] == 30
     assert radar['tomorrow_severe'][0]['tomorrow_rule'] == 'S3+'
-    assert radar['hot_deviations'][0]['rule'] == radar['hot_deviations'][0]['tomorrow_rule'] == 'S2+'
+    assert not radar['hot_deviations']  # Steady gains without a limit-up.
     radar = evaluate_anomaly_radar(market([10, 9, 8.1]), RANK, {RQ: quote(7.3, 8.1)}, {})
     assert radar['by_code'][RQ]['downward_rules'] == ['A1-']
     assert not radar['today_severe']
@@ -501,3 +501,19 @@ def test_hot_boundary_never_reconnects_and_urgent_requests_are_sticky(db, tmp_pa
         _, pool = live._select_ws_tier(guard, [RQ])
         assert not live._pins_need_reconnect({RQ}, set(pool))
     assert set(pool) == {RQ, hot[24]['code'], hot[25]['code']}
+
+
+@pytest.mark.parametrize('closes,price,expected', [
+    ([10, 10.7, 11.4, 12.2, 13, 13.5], 14, False),  # 40%, no limit-up
+    ([10, 10.5, 11.55, 12, 12.6, 13.3], 13.99, False),
+    ([10, 10.7, 11.4, 12.2, 13], 14.3, True),  # today's first limit-up
+    ([10, 10.5, 11.55, 12, 12.6, 13.3], 14, True),  # fourth prior session
+    ([10, 11, 11.55, 12, 12.6, 13.3], 14, False),  # fifth prior session
+])
+def test_hot_deviation_threshold_and_five_sessions(closes, price, expected):
+    m = market(closes)
+    marks = {INDEX: dict(price=1000)}
+    seed = evaluate_anomaly_radar(m, RANK, {}, marks, premarket=True)
+    assert seed['estimated_watch'][0]['code'] == RQ and not seed['hot_deviations']
+    radar = evaluate_anomaly_radar(m, RANK, {RQ: quote(price, closes[-1])}, marks)
+    assert bool(radar['hot_deviations']) is expected

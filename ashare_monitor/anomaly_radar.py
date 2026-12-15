@@ -347,8 +347,8 @@ def evaluate_anomaly_radar(precomputed, rank, quotes, benchmarks, official_notic
         negative = [k.replace('+', '-') for k, r in scans.items() if r and r['downward_hit']]
         if 'A1-' in negative and len(a.s1_minus_prior) >= 3:
             negative.append('S1-')
-        hot_candidate = short and (short['deviation_pct'] >= 15 or short['today_space_pct'] <= 55)
-        if not (now or soon or special or hot_candidate or negative or code in active or
+        detail_candidate = short and (short['deviation_pct'] >= 15 or short['today_space_pct'] <= 55)
+        if not (now or soon or special or detail_candidate or negative or code in active or
                 (ordinary and ordinary['today_triggered']) or (uncertain and short)):
             continue
         detail_risk = best
@@ -417,7 +417,11 @@ def evaluate_anomaly_radar(precomputed, rank, quotes, benchmarks, official_notic
             tomorrow.append(row(best))
         for key, risk in special.items():
             multi[key].append(row(risk, short_forecast if key == 'near_s2' else forecast))
-        if hot_candidate:
+        # Keep the broad detail and public-quote candidate pools independent of the ranking.
+        # Remove floating-point noise at the exact 40% boundary.
+        if (short and not uncertain and round(short['deviation_pct'], 10) >= 40
+                and (price == a.upper_limit or any(
+                    close == float(rules.calc_limit_up_price(prev)) for close, prev in a.price_ratios[:4]))):
             hot.append(row(short, short_forecast))
     today.sort(key=lambda r: (not r['today_triggered'], r['today_space_pct'], r['code']))
     tomorrow.sort(key=lambda r: (r['tomorrow_space_pct'], r['code']))
@@ -484,6 +488,8 @@ def build_preview_anomaly_radar(db, day, stocks, static_meta):
                 distance = len(dates)-17-j
                 factor *= 2.01**(min(10, max(0, distance))/10)/1.5**(min(6, max(0, distance+6))/6)
             close = round(pre/factor, 2)
+            if i >= 6 and remaining == 2:  # One limit-up in the synthetic three-session rally.
+                close = float(rules.calc_limit_up_price(last))
             bars.append([stamp, last, close, max(last, close), min(last, close), volume])
             daily.append(dict(date=stamp, close=close, pre_close=last, volume=volume))
             last = close

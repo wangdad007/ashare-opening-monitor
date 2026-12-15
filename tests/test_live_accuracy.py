@@ -50,7 +50,7 @@ def test_reference_radar_batch_bound_precision_and_rejection(monkeypatch):
 
 def test_ws_priority_and_read_only_public_fill(tmp_path, monkeypatch):
     t = at(DAY, '15:00:00')
-    m = market([10., 11., 12.], (6, 3))
+    m = market([8.4, 9., 9.9, 10.6, 11.3, 12.], (6, 3))
     seed = evaluate_anomaly_radar(m, RANK, {}, {})
     tracker = make_tracker(anomaly_context=dict(precomputed=m, rank=RANK, initial=seed, public_fallback=True))
     batch = Mock(return_value=dict(quotes={}))

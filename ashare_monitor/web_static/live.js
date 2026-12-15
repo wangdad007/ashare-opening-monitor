@@ -426,10 +426,10 @@ const hotCols=[
 ];
 const recentCols=[
   ['日期','day',r=>esc(r.day||r.start_date)],
-  ['状态 / 规则','status',r=>pill(r.status||r.rule,'monitor')],
+  ['状态 / 规则','status',r=>r.status==='已结束'?'已结束':pill(r.status||r.rule,'monitor')],
   ['开始','start_date',r=>pair(esc(r.start_date||r.start),r.start_date?'09:00':'')],
   ['结束','end_date',r=>pair(esc(r.end_date||r.end),r.end_date?'15:00':'')],
-  ['剩余 / 偏离','remaining_days',r=>r.status?'剩 '+esc(r.remaining_days??'--')+' 日':pct(r.pct)]
+  ['剩余 / 偏离','remaining_days',r=>r.status==='已结束'?'—':r.status?'剩 '+esc(r.remaining_days??'--')+' 日':pct(r.pct)]
 ];
 function tomorrowRisk(r){
   r=tradableRisk(r);
@@ -451,12 +451,18 @@ function tomorrowRisk(r){
     today_space_pct:null,deviation_pct:r.tomorrow_deviation_pct,scenarios:r.tomorrow_scenarios};
 }
 function radarCard(r){
-  const priceProgress=progress(priceDays(r),priceLimit(r))||r.window_day_label||'';
   const quote=r.price==null?item(r.code)||r:r;
+  const head=`<div class="cardHead">${star(r)}<strong>${esc(r.name)}</strong> ${esc(r.code.slice(0,6))}
+    <span class="quote ${color(quote.gain_pct)}">${num(quote.price)}　${change(quote.gain_pct)}</span></div>`;
+  if(radarTab===3&&r.status){
+    const remaining=r.status==='监管中'?' · 剩 '+esc(r.remaining_days??'--')+' 日':'';
+    return `<td>${head}<div>${r.status==='监管中'?pill(r.status,'monitor'):'已结束'}
+      ${esc(r.window_day_label||'')}${remaining}</div>${esc(r.start_date)} 至 ${esc(r.end_date)}</td>`;
+  }
+  const priceProgress=progress(priceDays(r),priceLimit(r))||r.window_day_label||'';
   const meta=[radarTab===2&&streaks(r),quoteSource(r),r.benchmark_estimated?'基准昨收估算':'',
     r.benchmark_stale?'基准陈旧':'',reachability(r)].filter(Boolean).map(esc).join(' · ');
-  return `<td><div class="cardHead">${star(r)}<strong>${esc(r.name)}</strong> ${esc(r.code.slice(0,6))}
-    <span class="quote ${color(quote.gain_pct)}">${num(quote.price)}　${change(quote.gain_pct)}</span></div>
+  return `<td>${head}
     <div class="tiers">${r.risks?.length&&r.tier?tierCell(r):''} ${esc(ruleText(r.rule_label)||r.rule||r.status||'')} ${esc(priceProgress)}</div>
     ${radarTab===1&&r.s1_count?`<div class="radarCardMeta">计次 ${esc(countWindow(r))} · 计价 ${esc(priceWindow(r))}</div>`:''}
     <div class="cardStats">${radarTab===3?recentCols.map(([label,,format])=>`<span>${label}<b>${format(r)}</b></span>`).join(''):
@@ -474,6 +480,7 @@ function radarTable(query){
   const pending=a.notice_status?.anchor_pending_days||[];
   const status=[a.is_demo?'演练行情':a.premarket_estimate?'盘前昨收估算':
     coverage!=null&&universe!=null?`实盘覆盖 ${coverage}/${universe}`:board.radar_pending?'雷达正在准备':'等待雷达行情'];
+  if(radarTab===2)status.unshift('10日偏离 ≥40% 且近5日涨停');
   if(estimates&&!a.premarket_estimate)status.push(`估算 ${estimates} 只 · 单列 ${a.estimated_watch?.length||0} 只`);
   const publicMarks=Object.values(a.benchmarks||{}).filter(b=>b.quote_source==='公开行情');
   if(publicMarks.length)status.push('公开基准 '+publicMarks.map(b=>b.code.slice(0,6)).join('/'));
@@ -503,13 +510,19 @@ function radarTable(query){
     add(multi.resumption_10d,()=>'复牌10日');
     add(multi.s1_multi,r=>'10日'+r.s1_count+'次');
     add(multi.near_s2,r=>'10日偏离'+(Number.isFinite(r.deviation_pct)?Math.round(r.deviation_pct)+'%':'线'));
-  }else if(radarTab===2)add((a.hot_deviations||[]).filter(r=>r.rule==='S2+'&&(!estimatedRisk(r)||a.premarket_estimate||a.is_demo)),()=>'');
+  }else if(radarTab===2)add((a.hot_deviations||[]).filter(r=>r.rule==='S2+'&&!estimatedRisk(r)),()=>'');
   const grouped=Array.from(map.values(),risks=>{
     const activeRisk=risks.find(v=>v.code===picked&&v.tierKey===pickedTier)||risks[0];
     return {...activeRisk,risks,activeRisk};
   });
-  const sections=radarTab===3?[['重点监控期证券',a.key_monitoring||[]],['近期严重异动 / 停牌',a.recent_severe||[]]]:[['',grouped]];
-  if(radarTab===2&&!a.premarket_estimate&&a.estimated_watch?.length)sections.push(['未获实盘价 / 昨收估算',a.estimated_watch.map(tradableRisk)]);
+  const monitoring=a.key_monitoring||[];
+  const sections=radarTab===3?[
+    ['监管期证券',monitoring.filter(r=>r.status==='监管中')],
+    ['历史监管期证券',monitoring.filter(r=>r.status==='已结束')],
+    ['近期严重异动 / 停牌',a.recent_severe||[]]
+  ]:[['',grouped]];
+  const watchEstimates=(a.estimated_watch||[]).filter(r=>Number.isFinite(r.deviation_pct)&&r.deviation_pct>=40);
+  if(radarTab===2&&watchEstimates.length)sections.push(['未获实盘价 / 昨收估算',watchEstimates.map(tradableRisk)]);
   visible=[];
   let body='';
   for(const [title,list] of sections){
@@ -527,7 +540,7 @@ function radarTable(query){
     if(!rows.length)body+='<tr class="blank"><td colspan="'+cols.length+'">'+(a.day?'暂无匹配记录':'等待异动数据')+'</td></tr>';
     for(const r of rows){
       const index=visible.push(r)-1;
-      body+='<tr data-index="'+index+'" class="'+(isPicked(r)?'chosen':'')+'">'+(mobile.matches?radarCard(r):cols.map(([label,key,format])=>
+      body+='<tr data-index="'+index+'" class="'+(isPicked(r)?'chosen':'')+'"'+(radarTab===3&&r.status==='已结束'?' data-ended':'')+'>'+(mobile.matches?radarCard(r):cols.map(([label,key,format])=>
         '<td data-label="'+label+'" title="'+esc(r[key]??'')+'">'+format(r,index)+'</td>').join(''))+'</tr>';
     }
   }

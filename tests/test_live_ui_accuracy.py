@@ -122,7 +122,8 @@ const live={code:'603370.XSHG',name:'华新精科',rule:'S2+',rule_label:'10日1
   theoretical_trigger_price:41.8931,yesterday_streak_label:'昨4连板',streak_label:'5连板',quote_source:'公开行情'};
 const wrong={...live,code:'000555.XSHE',name:'神州信息',rule:'A1+'};
 const estimated={...live,code:'002268.XSHE',name:'电科网安',estimated:true,stock_estimated:true,quote_source:'昨收估算'};
-board={anomaly_radar:{day:'2026-12-15',hot_deviations:[wrong,estimated,live],estimated_watch:[estimated],
+const lowEstimated={...estimated,code:'000001.XSHE',name:'低偏离估算',deviation_pct:18.5};
+board={anomaly_radar:{day:'2026-12-15',hot_deviations:[wrong,estimated,live],estimated_watch:[estimated,lowEstimated],
   coverage_count:1,universe:3,estimated_count:1,watch_updated_at:'2026-12-15',
   notice_status:{synced_days:17,missing_days:['2026-12-11'],failed_days:['2026-12-11'],anchor_pending_days:['2026-12-14']}}};
 group=7;radarTab=2;
@@ -131,13 +132,35 @@ for(const narrow of [false,true]){
   radarTable('');
   const rows=$('quotes').innerHTML;
   assert.match(rows,/华新精科.*未获实盘价 \/ 昨收估算.*电科网安/s);
+  assert.ok($('radarStatus').textContent.includes('10日偏离 ≥40% 且近5日涨停'));
   assert.match(rows,/昨4连板 · 5连板/);
   assert.match(rows,/公开行情/);
   assert.doesNotMatch(rows,/神州信息/);
+  assert.doesNotMatch(rows,/低偏离估算/);
   assert.equal(visible.filter(row=>row.code===estimated.code).length,1);
   assert.match($('radarStatus').textContent,/实盘覆盖 1\/3.*估算 1 只.*公告缺口 2026-12-11.*锚点待重建 2026-12-14/);
 }
 radarTab=3;
 radarTable('');
 assert.match($('radarStatus').textContent,/监控名单更新 2026-12-15.*公告已核验 17 日/);
+""")
+
+
+def test_monitoring_sections_desktop_and_mobile():
+    run_js(r"""
+const active={code:'603030.XSHG',name:'全筑股份',status:'监管中',start_date:'2026-12-04',
+  end_date:'2026-12-17',window_day_label:'第8日',remaining_days:2};
+const past={...active,code:'000555.XSHE',name:'历史样本',status:'已结束',window_day_label:'第10日',
+  end_date:'2026-12-14',remaining_days:0};
+board={anomaly_radar:{day:'2026-12-15',key_monitoring:[past,active],
+  recent_severe:[{code:'000721.XSHE',name:'近期样本',rule:'S2+',day:'2026-12-11'}]}};
+group=7;radarTab=3;
+for(const narrow of [false,true]){
+  mobile.matches=narrow;
+  radarTable('');
+  const rows=$('quotes').innerHTML;
+  assert.match(rows,/监管期证券 · 1.*全筑股份.*历史监管期证券 · 1.*data-ended.*历史样本.*近期严重异动 \/ 停牌 · 1.*近期样本/s);
+  for(const value of ['2026-12-04','2026-12-17','第8日','剩 2 日','已结束'])assert.ok(rows.includes(value));
+  assert.doesNotMatch(rows,/剩 0 日/);
+}
 """)
