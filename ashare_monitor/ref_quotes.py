@@ -112,7 +112,8 @@ def fetch_public_reference_quotes(codes, *, timeout=2.5, ttl=1.5, fetcher=None, 
                 return value
             # Slow polling can exceed TTL every time. Mark the previous round
             # explicitly while refreshing, never reuse it across dates or outages.
-            if background and saved.date() == stamp.date() and 0 <= (stamp-saved).total_seconds() <= 5:
+            grace = max(5, ttl * 2) if radar else 5
+            if background and saved.date() == stamp.date() and 0 <= (stamp-saved).total_seconds() <= grace:
                 unavailable = dict(value, refreshing=True)
         if key in _pending or len(_pending) >= 4:
             return unavailable
@@ -271,8 +272,9 @@ def supplement_radar(day, updated, quotes, benchmarks, seed):
     if not candidates:
         return quotes, benchmarks, updated
     requested = list(candidates)[:80]
+    ttl = 60 if instant.hour >= 15 else 15
     try:
-        batch = fetch_public_reference_quotes(requested, radar=True, background=True, timeout=2, ttl=4)
+        batch = fetch_public_reference_quotes(requested, radar=True, background=True, timeout=3, ttl=ttl)
     except (OSError, ValueError, RuntimeError):
         return quotes, benchmarks, updated
     extra, marks = {}, {}
